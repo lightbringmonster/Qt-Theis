@@ -27,6 +27,7 @@ void GameEngine::step(const Input &input)
     ++frame;
     ++phaseFrame;
     for (auto &p : particles) {
+        p.prev = p.pos;
         p.pos += p.vel;
         --p.life;
     }
@@ -47,6 +48,8 @@ void GameEngine::step(const Input &input)
 // 归一化后斜向与直线等速。子弹间隔和无敌时间都按逻辑帧计。
 void GameEngine::movePlayer(const Input &input)
 {
+    prevPlayer = player;
+    prevTilt = tilt;
     const QVector2D dir(input.right - input.left, input.down - input.up);
     slow = input.slow;
     tilt += (dir.x() - tilt) * 0.18f;
@@ -99,6 +102,7 @@ void GameEngine::updateEnemies()
         BulletPattern::spawn(bullets, Pattern::Rain, {}, player, frame / 43);
 
     for (auto &enemy : enemies) {
+        enemy.prev = enemy.pos;
         const int age = ++enemy.age;
         const int type = enemy.type;
         enemy.pos.setX(enemy.originX + (type ? -1 : 1) * 42 * std::sin(age * 0.022f));
@@ -143,6 +147,7 @@ void GameEngine::updateBoss()
 {
     const int t = phaseFrame - Intro;
     const int elapsed = frame - StageFrames;
+    prevBoss = boss;
     boss = {270 + 104 * std::sin(elapsed * 0.006f), 128 + 18 * std::sin(elapsed * 0.016f)};
     if (t < 0)
         return;
@@ -168,8 +173,10 @@ void GameEngine::updateShots()
 {
     const int threshold = (3 - phase) * (BossLife / 3);
     bool hit = false;
-    for (auto &shot : shots)
+    for (auto &shot : shots) {
+        shot.prev = shot.pos;
         shot.pos += shot.vel;
+    }
     shots.removeIf([&](const Bullet &shot) {
         if (shot.pos.y() < -24)
             return true;
@@ -222,6 +229,7 @@ void GameEngine::updateBullets()
         hurt |= touches(enemy.pos, player, EnemyRadius + HitRadius);
     const int previous = graze;
     for (auto &b : bullets) {
+        b.prev = b.pos;
         ++b.age;
         if (b.motion == Motion::Delayed && b.age <= Delay)
             continue;
@@ -261,6 +269,6 @@ void GameEngine::burst(QVector2D pos, int color, int count)
     for (int i = 0; i < count && particles.size() < 180; ++i) {
         const float a = i * 2.4f + frame * 0.1f;
         const QVector2D dir(std::cos(a), std::sin(a));
-        particles.append({pos, (1 + i % 5) * dir, color, 24});
+        particles.append({pos, (1 + i % 5) * dir, color, 24, pos});
     }
 }

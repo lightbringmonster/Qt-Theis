@@ -4,7 +4,7 @@
 #include <QStringList>
 #include <QVector>
 
-// 单局规则。窗口每 1/60 秒提交一次输入，绘制时只读这些数据。
+// 单局规则。窗口按 60 步/秒提交输入，绘制层以约 120 FPS 刷新并按帧间比例插值。
 class GameEngine {
 public:
     static constexpr int Width = 540, Height = 720, Fps = 60;
@@ -16,7 +16,8 @@ public:
     int frame = 0, score = 0, lives = 3, bombs = 3, kills = 0, graze = 0;
     bool finished = false, cleared = false, slow = false;
     QVector2D player{270, 620}, boss{270, 128};
-    float tilt = 0;
+    QVector2D prevPlayer{270, 620}, prevBoss{270, 128};  // 上一步位置，供绘制插值
+    float tilt = 0, prevTilt = 0;
     int invincible = 0, flash = 0;  // 剩余帧数，闪光最长 24 帧
     int phase = 0, phaseFrame = 0, bossHp = BossLife;
     QVector<Enemy> enemies;

@@ -133,7 +133,8 @@ void MainWindow::startGame()
     switchTo(Playing);
 }
 
-// 用纳秒乘以 60 累加。达到十亿就执行一帧，最多追赶 6 帧。
+// 渲染与逻辑解耦：引擎固定 60 步/秒，画面每 8ms 刷新一次（约 120 FPS）。
+// 纳秒乘以 60 累加，达到十亿就执行一步逻辑；剩余预算作为帧间插值比例，最多追赶 6 帧。
 void MainWindow::tick()
 {
     if (page != Playing) {
@@ -143,7 +144,6 @@ void MainWindow::tick()
     const auto ns = elapsed.nsecsElapsed();
     elapsed.restart();
     budget += qMin<qint64>(ns, 100000000) * GameEngine::Fps;
-    if (budget < 1000000000) return;
     auto down = [this](int k) { return held.contains(k); };
     while (budget >= 1000000000 && page == Playing) {
         budget -= 1000000000;
@@ -155,6 +155,7 @@ void MainWindow::tick()
         game->fps = qRound(paints * 1000.0 / fpsClock.restart());
         paints = 0;
     }
+    game->alpha = qBound(0.0f, float(budget) / 1e9f, 1.0f);
     if (page == Playing) game->update();
 }
 
