@@ -15,6 +15,7 @@
 class QSlider;
 class QStackedWidget;
 class QTableView;
+class QCloseEvent;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -38,6 +39,7 @@ protected:
     void keyPressEvent(QKeyEvent *event) override;
     void keyReleaseEvent(QKeyEvent *event) override;
     void changeEvent(QEvent *event) override;
+    void closeEvent(QCloseEvent *event) override;
 
 private:
     friend class UiTest;

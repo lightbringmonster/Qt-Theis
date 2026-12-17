@@ -218,6 +218,108 @@ private slots:
         host.abort();
     }
 
+    void heartbeatRtt()
+    {
+        OnlineSession host, guest;
+        OnlineConfig requested;
+        QString roomCode;
+        bool guestMatched = false, hostMatched = false;
+        QStringList errors;
+        connect(&host, &OnlineSession::roomCreated, &host,
+                [&](const QString &code) { roomCode = code; });
+        connect(&host, &OnlineSession::matched, &host,
+                [&](const OnlineConfig &, bool) { hostMatched = true; });
+        connect(&guest, &OnlineSession::matched, &guest,
+                [&](const OnlineConfig &, bool) { guestMatched = true; });
+        connect(&host, &OnlineSession::error, &host,
+                [&](const QString &message) { errors << "host: " + message; });
+        connect(&guest, &OnlineSession::error, &guest,
+                [&](const QString &message) { errors << "guest: " + message; });
+        QVERIFY(host.hostLan(0, requested));
+        QVERIFY(guest.joinLan(QStringLiteral("127.0.0.1"), host.listeningPort(), roomCode));
+        QTRY_VERIFY_WITH_TIMEOUT(guestMatched, 3000);
+        QVERIFY(!hostMatched);
+        guest.begin();
+        QTRY_VERIFY_WITH_TIMEOUT(hostMatched, 3000);
+        host.begin();
+
+        // 心跳让两端在一秒内交换 ping/pong，得到往返时延样本；测试事件循环有调度粒度，只设宽松上限。
+        QTRY_VERIFY_WITH_TIMEOUT(host.rttMsec() >= 0 && guest.rttMsec() >= 0, 3000);
+        QVERIFY(host.rttMsec() <= 60);
+        QVERIFY(guest.rttMsec() <= 60);
+
+        host.abort();
+        guest.abort();
+        QTest::qWait(100);
+        QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QStringLiteral("; "))));
+    }
+
+    void silentDisconnect()
+    {
+        OnlineSession host, guest;
+        OnlineConfig requested;
+        QString roomCode;
+        QStringList errors;
+        connect(&host, &OnlineSession::roomCreated, &host,
+                [&](const QString &code) { roomCode = code; });
+        connect(&host, &OnlineSession::error, &host,
+                [&](const QString &message) { errors << "host: " + message; });
+        connect(&guest, &OnlineSession::error, &guest,
+                [&](const QString &message) { errors << "guest: " + message; });
+        QVERIFY(host.hostLan(0, requested));
+        QVERIFY(guest.joinLan(QStringLiteral("127.0.0.1"), host.listeningPort(), roomCode));
+        bool guestMatched = false, hostMatched = false;
+        connect(&guest, &OnlineSession::matched, &guest,
+                [&](const OnlineConfig &, bool) { guestMatched = true; });
+        connect(&host, &OnlineSession::matched, &host,
+                [&](const OnlineConfig &, bool) { hostMatched = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(guestMatched, 3000);
+        guest.begin();
+        QTRY_VERIFY_WITH_TIMEOUT(hostMatched, 3000);
+        host.begin();
+        QTest::qWait(50);
+
+        // 静默超时缩短到测试量级：对端不再发来任何消息时快速给出“对方连接中断”。
+        host.setTestSilentTimeout(700);
+        guest.setTestSilentTimeout(400);
+        host.setTestMute(true);
+        guest.setTestMute(true);
+        QTRY_VERIFY_WITH_TIMEOUT(errors.count() >= 2, 5000);
+        QVERIFY(errors.join(QStringLiteral("; ")).contains(QStringLiteral("对方连接中断")));
+        host.abort();
+        guest.abort();
+    }
+
+    void byeOnAbort()
+    {
+        OnlineSession host, guest;
+        OnlineConfig requested;
+        QString roomCode;
+        bool guestPeerLeft = false, hostPeerLeft = false;
+        connect(&host, &OnlineSession::roomCreated, &host,
+                [&](const QString &code) { roomCode = code; });
+        connect(&guest, &OnlineSession::peerLeft, &guest, [&] { guestPeerLeft = true; });
+        connect(&host, &OnlineSession::peerLeft, &host, [&] { hostPeerLeft = true; });
+        QVERIFY(host.hostLan(0, requested));
+        QVERIFY(guest.joinLan(QStringLiteral("127.0.0.1"), host.listeningPort(), roomCode));
+        bool guestMatched = false, hostMatched = false;
+        connect(&guest, &OnlineSession::matched, &guest,
+                [&](const OnlineConfig &, bool) { guestMatched = true; });
+        connect(&host, &OnlineSession::matched, &host,
+                [&](const OnlineConfig &, bool) { hostMatched = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(guestMatched, 3000);
+        guest.begin();
+        QTRY_VERIFY_WITH_TIMEOUT(hostMatched, 3000);
+        host.begin();
+        QTest::qWait(50);
+
+        // 对局中主动退出先发 bye：对端立即得到退出提示，而不是等静默超时。
+        host.abort();
+        QTRY_VERIFY_WITH_TIMEOUT(guestPeerLeft, 2000);
+        QVERIFY(!hostPeerLeft);
+        guest.abort();
+    }
+
     void serverLockstep()
     {
         const QString javac = QStandardPaths::findExecutable(QStringLiteral("javac"));

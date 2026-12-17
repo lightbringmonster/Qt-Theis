@@ -12,6 +12,14 @@
 - **协议版本** 1 → 2。旧版客户端连接会得到版本不一致提示，不再配对。
 - 测试：`NetworkTest` 新增 `handshakeWrongCode`（错误房间号被拒、提示正确、同一房间仍可加入）、`handshakeSilentTimeout`（不发 hello 的连接 5 秒被断、房间仍可用）、`handshakeBuildMismatch`（改写本端构建标识后配对被拒、正常玩家仍可加入）。全套 NetworkTest、UiTest 通过。
 
+### T3 心跳与断开
+
+- **心跳与往返时延**：进入 `Running` 后每秒发送 `{"type":"ping","t":<本地毫秒>}`，对端原值回 `pong`；往返时延 = 收到 pong 的本地时间 − t，保留最近 10 次的平均值，联机 HUD 显示"往返 N ms"（`GameWidget::onlineRtt`，MainWindow 每帧回填）。
+- **静默判定**：对局中收到的任何对端消息（输入、校验、pong）都刷新计时；连续 10 秒无消息调用 `fail("对方连接中断")`，同一秒级计时器负责发送 ping。
+- **主动退出**：`abort()` 在对局进行中先发 `{"type":"bye"}`、flush 后 `disconnectFromHost()` 优雅关闭；对端收到 bye 立即提示"对方已退出对局"（新信号 `peerLeft`），不再显示"连接已断开"。窗口关闭（`MainWindow::closeEvent`）走同一入口。
+- **中继回收**：`LunarRelay.startRelay()` 在配对后把读写超时改为 60 秒，超时或静默断开即关闭双方连接；每次连接关闭打印 `active=N`。本机验证：CREATE/JOIN/PAIRED 后双方直接断开，中继输出 `connection closed, active=1`、`connection closed, active=0`，CLIENTS 计数归零。
+- 测试：`NetworkTest` 新增 `heartbeatRtt`（对局中两端一秒内得到往返时延样本）、`silentDisconnect`（用测试钩子缩短静默时限并静默本端发送，两端都得到"对方连接中断"）、`byeOnAbort`（abort 先发 bye，对端 2 秒内收到退出提示）。测试钩子：`setTestSilentTimeout` / `setTestMute`。全套 NetworkTest、UiTest 通过。
+
 ## 2026-12-16 · 双人 AI 友机与千问 LLM 增强
 
 ### 目标

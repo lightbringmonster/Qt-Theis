@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GameEngine.h"
+#include <QElapsedTimer>
 #include <QJsonObject>
 #include <QList>
 #include <QMap>
@@ -37,6 +38,9 @@ public:
     bool isHost() const { return isHost_; }
     quint16 listeningPort() const { return server_.serverPort(); }
 
+    // 对局中最近 10 次往返时延的平均值（毫秒）；尚无样本时返回 -1。
+    int rttMsec() const;
+
     // 构建标识“协议版本/提交短哈希/编译器-架构”，握手时两端必须一致。
     static QString buildIdentity();
 
@@ -46,12 +50,16 @@ public:
 
     // 只在测试中使用：替换本端构建标识，验证构建不一致时拒绝配对。
     void setTestBuild(const QString &build) { buildOverride_ = build; }
+    // 只在测试中使用：缩短静默判定时限，或丢弃本端发送以模拟对端失联。
+    void setTestSilentTimeout(int msec) { silentTimeoutMs_ = msec; }
+    void setTestMute(bool muted) { muted_ = muted; }
 
 signals:
     void statusChanged(const QString &status);
     void roomCreated(const QString &roomCode);
     void matched(const OnlineConfig &config, bool isHost);
     void desync(quint64 tick);
+    void peerLeft();
     void error(const QString &message);
 
 private:
@@ -89,16 +97,22 @@ private:
     void sendHello();
     void sendStart();
     void sendInput(quint64 tick, const Input &input);
+    void sendBye();
+    void onHeartbeat();
     void handleHello(const QJsonObject &object, QTcpSocket *peer);
     void handleStart(const QJsonObject &object);
     void handleReady(const QJsonObject &object);
     void handleInput(const QJsonObject &object);
     void handleChecksum(const QJsonObject &object);
+    void handlePing(const QJsonObject &object);
+    void handlePong(const QJsonObject &object);
     static int encodeInput(const Input &input);
     static Input decodeInput(int bits);
 
     Role role_ = Role::LanHost;
     State state_ = State::Idle;
+    // 静默判定时限：连续这么久没有对端消息视为断开。
+    static constexpr qint64 PeerSilentTimeoutMs = 10000;
     bool isHost_ = false;
     OnlineConfig config_;
     QString roomCode_;
@@ -112,4 +126,11 @@ private:
     QMap<quint64, quint64> localChecksums_;
     QMap<quint64, quint64> remoteChecksums_;
     quint64 nextTick_ = 0;
+    // 心跳与断线检测：只统计对局中收到的对端消息。
+    QElapsedTimer clock_;
+    QTimer heartbeat_;
+    QList<qint64> rttSamples_;
+    qint64 lastPeerMessageMs_ = 0;
+    qint64 silentTimeoutMs_ = PeerSilentTimeoutMs;
+    bool muted_ = false;
 };

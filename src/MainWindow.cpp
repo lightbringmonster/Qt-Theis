@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 #include "Artwork.h"
 #include "LLMAI.h"
+#include <QCloseEvent>
 #include <QDialog>
 #include <QDateTime>
 #include <QFile>
@@ -183,6 +184,14 @@ MainWindow::MainWindow(const QString &dataDir)
         onlineActive = false;
         online->abort();
         warning = QStringLiteral("联机中断：") + message;
+        switchTo(Home);
+    });
+    connect(online, &OnlineSession::peerLeft, this, [this] {
+        if (!onlineActive)
+            return;
+        onlineActive = false;
+        online->abort();
+        warning = QStringLiteral("对方已退出对局");
         switchTo(Home);
     });
     leaderboard = new LeaderboardClient(&prefs, this);
@@ -936,6 +945,7 @@ void MainWindow::tick()
             budget -= 1000000000;
             auto &e = game->engine;
             e.step(playerInput, allyInput);
+            game->onlineRtt = online->rttMsec();
             bomb = false;
             if (e.phase == 1 && e.phaseFrame == 0) audio.music("boss");
             for (const auto &sound : std::as_const(e.sounds)) audio.play(sound);
@@ -1057,6 +1067,16 @@ void MainWindow::changeEvent(QEvent *event)
             switchTo(Paused);
         }
     }
+}
+
+// 关闭窗口时若对局还在进行，先通知对端再退出。
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+    if (onlineActive) {
+        onlineActive = false;
+        online->abort();
+    }
+    QMainWindow::closeEvent(event);
 }
 
 // 忽略系统重复按键，连续移动和连射由每帧读取的集合驱动。

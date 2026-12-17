@@ -15,6 +15,10 @@ constexpr int MaxLineBytes = 64 * 1024;
 // 房主最多同时保留 4 个等待握手的连接，超时或校验失败只断开自己。
 constexpr int MaxHandshakes = 4;
 constexpr int HandshakeTimeoutMs = 5000;
+// 心跳周期与静默判定：进入对局后每秒一次 ping。
+constexpr int HeartbeatIntervalMs = 1000;
+// 保留最近 10 次 ping 的往返时延。
+constexpr int RttSampleCount = 10;
 
 #ifndef LUNAR_BUILD_COMMIT
 #define LUNAR_BUILD_COMMIT "unknown"
@@ -26,7 +30,9 @@ constexpr int HandshakeTimeoutMs = 5000;
 
 OnlineSession::OnlineSession(QObject *parent) : QObject(parent)
 {
+    clock_.start();
     connect(&server_, &QTcpServer::newConnection, this, &OnlineSession::onNewConnection);
+    connect(&heartbeat_, &QTimer::timeout, this, &OnlineSession::onHeartbeat);
 }
 
 OnlineSession::~OnlineSession()
@@ -37,6 +43,7 @@ OnlineSession::~OnlineSession()
 void OnlineSession::resetConnection()
 {
     state_ = State::Idle;
+    heartbeat_.stop();
     server_.close();
     while (server_.hasPendingConnections()) {
         if (auto *pending = server_.nextPendingConnection())
@@ -63,6 +70,8 @@ void OnlineSession::resetConnection()
     remoteInputs_.clear();
     localChecksums_.clear();
     remoteChecksums_.clear();
+    rttSamples_.clear();
+    lastPeerMessageMs_ = 0;
     nextTick_ = 0;
 }
 
@@ -92,9 +101,30 @@ QString OnlineSession::build() const
     return buildOverride_.isEmpty() ? buildIdentity() : buildOverride_;
 }
 
+// 主动退出先给对端发一条 bye，再优雅关闭连接，保证提示能在 2 秒内到达。
 void OnlineSession::abort()
 {
+    if (socket_ && (state_ == State::Running || state_ == State::Matched)
+        && socket_->state() == QAbstractSocket::ConnectedState) {
+        sendBye();
+        socket_->flush();
+        QTcpSocket *socket = socket_;
+        socket_ = nullptr;
+        socket->disconnect(this);
+        connect(socket, &QTcpSocket::disconnected, socket, &QTcpSocket::deleteLater);
+        socket->disconnectFromHost();
+    }
     resetConnection();
+}
+
+int OnlineSession::rttMsec() const
+{
+    if (rttSamples_.isEmpty())
+        return -1;
+    qint64 total = 0;
+    for (qint64 sample : rttSamples_)
+        total += sample;
+    return int(total / rttSamples_.size());
 }
 
 bool OnlineSession::hostLan(quint16 port, const OnlineConfig &config)
@@ -424,7 +454,7 @@ void OnlineSession::processRelayLine(const QString &line)
 
 void OnlineSession::sendText(const QByteArray &line)
 {
-    if (socket_)
+    if (socket_ && !muted_)
         socket_->write(line);
 }
 
@@ -467,9 +497,20 @@ void OnlineSession::sendInput(quint64 tick, const Input &input)
 
 void OnlineSession::processPeerMessage(const QJsonObject &object)
 {
+    // 静默判定统计对局中收到的任何对端消息：输入、校验、pong 都算。
+    if (state_ == State::Running)
+        lastPeerMessageMs_ = clock_.elapsed();
     const QString type = object.value("type").toString();
     if (type == QStringLiteral("error")) {
         fail(object.value("message").toString(QStringLiteral("联机出错")));
+    } else if (type == QStringLiteral("bye")
+               && (state_ == State::Running || state_ == State::Matched)) {
+        resetConnection();
+        emit peerLeft();
+    } else if (type == QStringLiteral("ping") && state_ == State::Running) {
+        handlePing(object);
+    } else if (type == QStringLiteral("pong") && state_ == State::Running) {
+        handlePong(object);
     } else if (type == QStringLiteral("hello") && isHost_ && state_ == State::WaitHello) {
         // 中继配对后的握手直接走对局连接；局域网的等待握手在 readHandshake 单独处理。
         handleHello(object, socket_);
@@ -621,6 +662,8 @@ void OnlineSession::begin()
         localInputs_.insert(tick, Input{});
         sendInput(tick, Input{});
     }
+    lastPeerMessageMs_ = clock_.elapsed();
+    heartbeat_.start(HeartbeatIntervalMs);
     setStatus(QStringLiteral("对局开始"));
 }
 
@@ -671,6 +714,47 @@ void OnlineSession::sendChecksum(quint64 tick, quint64 checksum)
                 emit desync(tick);
         }
     }
+}
+
+void OnlineSession::sendBye()
+{
+    QJsonObject object;
+    object.insert("type", "bye");
+    sendJson(object);
+}
+
+// 每秒发一次 ping 保活并测量往返时延；同一计时器负责静默判定。
+void OnlineSession::onHeartbeat()
+{
+    if (state_ != State::Running)
+        return;
+    if (clock_.elapsed() - lastPeerMessageMs_ > silentTimeoutMs_) {
+        fail(QStringLiteral("对方连接中断"));
+        return;
+    }
+    QJsonObject object;
+    object.insert("type", "ping");
+    object.insert("t", double(clock_.elapsed()));
+    sendJson(object);
+}
+
+void OnlineSession::handlePing(const QJsonObject &object)
+{
+    QJsonObject reply;
+    reply.insert("type", "pong");
+    reply.insert("t", object.value("t").toDouble());
+    sendJson(reply);
+}
+
+void OnlineSession::handlePong(const QJsonObject &object)
+{
+    const qint64 sent = qint64(object.value("t").toDouble(-1));
+    if (sent < 0)
+        return;
+    const qint64 rtt = qMax<qint64>(0, clock_.elapsed() - sent);
+    rttSamples_.append(rtt);
+    while (rttSamples_.size() > RttSampleCount)
+        rttSamples_.removeFirst();
 }
 
 int OnlineSession::encodeInput(const Input &input)

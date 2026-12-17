@@ -111,8 +111,9 @@ public final class LunarRelay {
 
     private static void startRelay(Conn host, Conn guest) {
         try {
-            host.socket.setSoTimeout(0);
-            guest.socket.setSoTimeout(0);
+            // 配对后 60 秒没有读写就断开，避免静默断开的连接占住线程和 CLIENTS 计数。
+            host.socket.setSoTimeout(60_000);
+            guest.socket.setSoTimeout(60_000);
         } catch (IOException e) {
             host.close();
             guest.close();
@@ -135,6 +136,7 @@ public final class LunarRelay {
         } finally {
             from.close();
             to.close();
+            System.out.println("connection closed, active=" + CLIENTS.get());
         }
     }
 
