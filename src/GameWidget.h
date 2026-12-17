@@ -20,7 +20,8 @@ protected:
 private:
     // 设备分辨率下缓存的文本与旋转贴图，窗口缩放后整体重建。
     struct Glyph { QPixmap pix; QPointF anchor; QString text; };
-    QPixmap backdrop, scenery, player, enemies[2], guardian, portrait, seal, aura, talisman, dust[3];
+    QPixmap backdrop, scenery, player, allyPlane, enemies[2], guardian, portrait, seal, aura,
+            talisman, allyTalisman, dust[3];
     QPixmap ammo[static_cast<int>(Shape::Count)][8];
     QPixmap hudBase, sceneryView, overlays[4], portraitView;
     int hudLives = -1, hudBombs = -1;

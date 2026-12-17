@@ -15,17 +15,37 @@ static bool touches(QVector2D a, QVector2D b, float reach)
 // 用默认初值一次性还原所有状态，包括私有冷却计数。
 void GameEngine::reset()
 {
+    // 模式与友机参数属于本局配置，不能随局面一起被默认值覆盖。
+    const GameMode previousMode = mode;
+    const AllySettings settings = allySettings;
     *this = GameEngine{};
+    mode = previousMode;
+    allySettings.durability = std::clamp(settings.durability, 1, 9);
+    allySettings.respawnFrames = std::clamp(settings.respawnFrames, 1, 10 * Fps);
+    if (mode != GameMode::Single) {
+        ally.active = true;
+        ally.durability = allySettings.durability;
+        ally.pos = {std::clamp(player.x() - 56.f, 14.f, Width - 14.f),
+                    std::clamp(player.y() + 52.f, phase ? 54.f : 24.f, Height - 36.f)};
+        ally.prev = ally.pos;
+    }
 }
 
 // 每次只走一帧，不读取系统时间。暂停时由窗口停止调用。
 void GameEngine::step(const Input &input)
+{
+    step(input, {});
+}
+
+void GameEngine::step(const Input &input, const Input &allyInput)
 {
     sounds.clear();
     if (finished)
         return;
     ++frame;
     ++phaseFrame;
+    if (allyLineFrames > 0)
+        --allyLineFrames;
     for (auto &p : particles) {
         p.prev = p.pos;
         p.pos += p.vel;
@@ -34,6 +54,8 @@ void GameEngine::step(const Input &input)
     particles.removeIf([](const Particle &p) { return p.life <= 0; });
 
     movePlayer(input);
+    if (mode != GameMode::Single)
+        moveAlly(allyInput);
     if (frame == StageFrames)
         enterPhase(1);
     if (phase == 0)
@@ -74,6 +96,93 @@ void GameEngine::movePlayer(const Input &input)
         bullets.clear();
         burst(player, 6, 48);
         sounds << "spell";
+    }
+}
+
+// FNV-1a 64 位校验。联机两端逐帧输入一致时，这个值也应一致。
+quint64 GameEngine::stateChecksum() const
+{
+    quint64 hash = 1469598103934665603ULL;
+    auto add = [&hash](const void *data, size_t size) {
+        const auto *bytes = static_cast<const unsigned char *>(data);
+        for (size_t i = 0; i < size; ++i) {
+            hash ^= bytes[i];
+            hash *= 1099511628211ULL;
+        }
+    };
+    auto addInt = [&add](int value) { add(&value, sizeof(value)); };
+    auto addFloat = [&add](float value) { add(&value, sizeof(value)); };
+    auto addBool = [&add](bool value) { const unsigned char byte = value; add(&byte, 1); };
+    auto addVec = [&addFloat](QVector2D value) { addFloat(value.x()); addFloat(value.y()); };
+
+    addInt(frame); addInt(score); addInt(lives); addInt(bombs); addInt(kills); addInt(graze);
+    addBool(finished); addBool(cleared); addBool(slow);
+    addInt(phase); addInt(phaseFrame); addInt(bossHp);
+    addInt(invincible); addInt(flash); addInt(cooldown);
+    addInt(int(mode));
+    addInt(allySettings.durability); addInt(allySettings.respawnFrames);
+    addVec(player); addVec(boss); addFloat(tilt);
+    addVec(ally.pos); addInt(ally.durability); addInt(ally.cooldown);
+    addInt(ally.invincible); addInt(ally.respawn); addFloat(ally.tilt); addBool(ally.active);
+    addInt(int(enemies.size()));
+    for (const auto &enemy : enemies) {
+        addVec(enemy.pos); addInt(enemy.type); addInt(enemy.hp);
+        addFloat(enemy.originX); addInt(enemy.age);
+    }
+    addInt(int(bullets.size()));
+    for (const auto &bullet : bullets) {
+        addVec(bullet.pos); addVec(bullet.vel); addInt(int(bullet.shape));
+        addInt(bullet.color); addFloat(bullet.radius); addInt(int(bullet.motion));
+        addInt(bullet.age); addBool(bullet.grazed); addBool(bullet.ally);
+    }
+    addInt(int(shots.size()));
+    for (const auto &shot : shots) {
+        addVec(shot.pos); addVec(shot.vel); addInt(int(shot.shape));
+        addInt(shot.color); addFloat(shot.radius); addInt(int(shot.motion));
+        addInt(shot.age); addBool(shot.grazed); addBool(shot.ally);
+    }
+    return hash;
+}
+
+// 友机同样只接受按键快照，因此飞控逻辑、加速减速和判定都能被重放与测试。
+void GameEngine::moveAlly(const Input &input)
+{
+    AllyState &a = ally;
+    if (!a.active) {
+        if (a.respawn > 0 && --a.respawn == 0) {
+            a.active = true;
+            a.durability = allySettings.durability;
+            a.invincible = 120;
+            a.cooldown = 0;
+            a.tilt = 0;
+            a.pos = {std::clamp(player.x() - 56.f, 14.f, Width - 14.f),
+                     std::clamp(player.y() + 52.f, phase ? 54.f : 24.f, Height - 36.f)};
+            // 复活是瞬移，插值起点跟随新位置，避免拖出残影。
+            a.prev = a.pos;
+            burst(a.pos, 1, 24);
+        }
+        return;
+    }
+    a.prev = a.pos;
+    a.prevTilt = a.tilt;
+    const QVector2D dir(input.right - input.left, input.down - input.up);
+    a.tilt += (dir.x() - a.tilt) * 0.18f;
+    a.pos += dir.normalized() * (input.slow ? 2.f : 4.8f);
+    a.pos.setX(std::clamp(a.pos.x(), 14.f, Width - 14.f));
+    a.pos.setY(std::clamp(a.pos.y(), phase ? 54.f : 24.f, Height - 22.f));
+    a.cooldown = std::max(0, a.cooldown - 1);
+    a.invincible = std::max(0, a.invincible - 1);
+    if (a.cooldown == 0) {
+        for (float offset : {-8.f, 8.f}) {
+            Bullet shot;
+            shot.pos = a.pos + QVector2D(offset, -8);
+            shot.vel = {0, -13};
+            shot.shape = Shape::Needle;
+            shot.color = 1;
+            shot.ally = true;
+            shots.append(shot);
+        }
+        a.cooldown = AllyShotInterval;
     }
 }
 
@@ -227,6 +336,12 @@ void GameEngine::updateBullets()
     bool hurt = phase && phaseFrame >= Intro && touches(boss, player, BossRadius + HitRadius);
     for (const auto &enemy : enemies)
         hurt |= touches(enemy.pos, player, EnemyRadius + HitRadius);
+    bool allyHurt = false;
+    if (mode != GameMode::Single && ally.active) {
+        allyHurt = phase && phaseFrame >= Intro && touches(boss, ally.pos, BossRadius + HitRadius);
+        for (const auto &enemy : enemies)
+            allyHurt |= touches(enemy.pos, ally.pos, EnemyRadius + HitRadius);
+    }
     const int previous = graze;
     for (auto &b : bullets) {
         b.prev = b.pos;
@@ -236,17 +351,19 @@ void GameEngine::updateBullets()
         b.pos += b.vel;
         if (b.motion == Motion::Wave)
             b.pos.setX(b.pos.x() + 1.2f * std::cos(b.age * 0.08f));
-        if (invincible)
-            continue;
         const float reach = b.radius + HitRadius;
-        if (touches(b.pos, player, reach)) {
-            hurt = true;
-        } else if (!b.grazed && touches(b.pos, player, reach + 13)) {
-            b.grazed = true;
-            ++graze;
-            score += 50;
-            burst(b.pos, 7, 3);
+        if (!invincible) {
+            if (touches(b.pos, player, reach)) {
+                hurt = true;
+            } else if (!b.grazed && touches(b.pos, player, reach + 13)) {
+                b.grazed = true;
+                ++graze;
+                score += 50;
+                burst(b.pos, 7, 3);
+            }
         }
+        if (ally.active && !ally.invincible && touches(b.pos, ally.pos, reach))
+            allyHurt = true;
     }
     if (previous != graze)
         sounds << "graze";
@@ -256,6 +373,18 @@ void GameEngine::updateBullets()
         bullets.clear();
         burst(player, 0, 32);
         sounds << "hurt";
+    }
+    if (allyHurt && ally.active && !ally.invincible) {
+        --ally.durability;
+        ally.invincible = 90;
+        burst(ally.pos, 1, 24);
+        if (!sounds.contains("hurt"))
+            sounds << "hurt";
+        if (ally.durability <= 0) {
+            ally.durability = 0;
+            ally.active = false;
+            ally.respawn = allySettings.respawnFrames;
+        }
     }
     bullets.removeIf([](const Bullet &b) {
         return b.age > 600 || b.pos.x() < -32 || b.pos.x() > Width + 32

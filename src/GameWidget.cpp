@@ -15,7 +15,7 @@ const QString spells[] = {"", "星符「双弦天河」", "花符「乱樱星雨
 
 // 精灵缓存的角色号，与尺寸、角度分箱一起构成键。
 enum SpriteRole { RoleDust = 1, RoleShot, RoleAura, RoleSeal, RolePlayer,
-                  RoleEnemy, RoleGuardian, RoleParticle };
+                  RoleEnemy, RoleGuardian, RoleParticle, RoleAllyShot, RoleAlly };
 
 // 逻辑帧之间的绘制插值。模拟步保持 60 步/秒，画面以约 120 FPS 呈现。
 QVector2D lerped(const QVector2D &prev, const QVector2D &cur, float a)
@@ -136,8 +136,8 @@ QPixmap bulletImage(Shape shape, QColor color)
     return pix;
 }
 
-// 自机发射朱印符札，避免与雨幕中的冰蓝针弹混淆。
-QPixmap playerShot()
+// 自机发射朱印符札，友机用同形蓝印区分；避免与雨幕中的冰蓝针弹混淆。
+QPixmap playerShot(bool ally)
 {
     QPixmap image(72,72);
     image.fill(Qt::transparent);
@@ -145,14 +145,16 @@ QPixmap playerShot()
     p.setRenderHint(QPainter::Antialiasing);
     p.translate(36,36);
     p.scale(2,2);
+    const QColor accent = ally ? QColor("#3f6fd0") : QColor("#c74844");
+    const QColor trailColor = ally ? QColor("#9fdcff") : gold;
     QLinearGradient trail(0,1,0,18);
-    trail.setColorAt(0,gold);
+    trail.setColorAt(0,trailColor);
     trail.setColorAt(1,Qt::transparent);
     p.fillRect(QRectF(-3.5,1,7,17),trail);
-    p.setPen(QPen(QColor("#c74844"),0.8));
+    p.setPen(QPen(accent,0.8));
     p.setBrush(ivory);
     p.drawRect(QRectF(-3.5,-9,7,15));
-    p.fillPath(star(4,3,1.4).translated(0,-4),QColor("#c74844"));
+    p.fillPath(star(4,3,1.4).translated(0,-4),accent);
     p.drawLine(0,0,0,4);
     return image;
 }
@@ -298,13 +300,20 @@ GameWidget::GameWidget(QWidget *parent) : QWidget(parent)
         return QPixmap(":/assets/characters/"+name+".png").scaledToWidth(size,Qt::SmoothTransformation);
     };
     player = character("player",116);
+    allyPlane = player;
+    {
+        QPainter tint(&allyPlane);
+        tint.setCompositionMode(QPainter::CompositionMode_SourceAtop);
+        tint.fillRect(allyPlane.rect(), QColor(88,150,255,95));
+    }
     enemies[0] = character("fairy",100);
     enemies[1] = character("spirit",116);
     guardian = character("guardian",220);
     portrait.load(":/assets/characters/boss.png");
     seal = magicSeal();
     aura = bossAura();
-    talisman = playerShot();
+    talisman = playerShot(false);
+    allyTalisman = playerShot(true);
     // 漂浮花屑按 10 倍分辨率预渲染，运行时缩放直绘。
     for (int i = 0; i < 3; ++i) {
         QPixmap m(80,80);
@@ -441,6 +450,35 @@ void GameWidget::drawHud(QPainter &p)
     value(408, QString::number(engine.graze), "#78effc", 27);
     value(452, QString::asprintf("%02d:%02d", seconds/60, seconds%60), ivory, 27);
     if (showFps) value(732, QString("%1 FPS").arg(fps), ivory, 17);
+    if (engine.mode != GameMode::Single) {
+        QFont f = fontFor("Microsoft YaHei",21,1);
+        f.setBold(true);
+        const QString label = engine.mode == GameMode::DuoLocal
+            ? QStringLiteral("友机 · 本地AI")
+            : engine.mode == GameMode::DuoOnline ? QStringLiteral("玩家2 · 联机")
+            : QStringLiteral("友机 · AI增强");
+        Artwork::outlined(p,label,f,{619.0,307.0},QColor("#a9e2ff"),3.4,Qt::AlignLeft);
+        if (engine.ally.active)
+            value(307,QString("%1/%2").arg(engine.ally.durability).arg(engine.allySettings.durability),
+                  "#a9e2ff",27);
+        else
+            value(307,QString("退场 %1s").arg((engine.ally.respawn + GameEngine::Fps - 1)
+                  / GameEngine::Fps),"#a9e2ff",22);
+    }
+    if (engine.mode != GameMode::Single && !engine.allyLine.isEmpty()
+        && engine.allyLineFrames > 0) {
+        p.save();
+        p.setOpacity(std::clamp(engine.allyLineFrames / 30.0, 0.0, 1.0));
+        const QRectF box(611,474,372,76);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(14,12,38,150));
+        p.drawRoundedRect(box,8,8);
+        p.setFont(fontFor("Microsoft YaHei",16,0.4));
+        p.setPen(QColor("#fff1dc"));
+        p.drawText(box.adjusted(12,8,-12,-8),Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap,
+                   "AI  " + engine.allyLine);
+        p.restore();
+    }
     if (engine.phase) {
         // 底边标记跟随首领的横坐标，只提供瞄准提示。
         const QPointF mark(Artwork::Field.left() + lerped(engine.prevBoss, engine.boss, alpha).x(), 746);
@@ -491,12 +529,19 @@ void GameWidget::drawField(QPainter &p)
     }
     p.setOpacity(0.79);
     for (const auto &s : g.shots)
-        blit(p, RoleShot, talisman, lerped(s.prev, s.pos, alpha).toPointF(), 36);
+        blit(p, s.ally ? RoleAllyShot : RoleShot, s.ally ? allyTalisman : talisman,
+             lerped(s.prev, s.pos, alpha).toPointF(), s.ally ? 32 : 36);
     p.setOpacity(1);
     if (g.phase) {
         p.setOpacity(0.71);
         blit(p, RoleAura, aura, lerped(g.prevBoss, g.boss, alpha).toPointF(),
              326, ft * 0.23, 6);
+        p.setOpacity(1);
+    }
+    if (g.mode != GameMode::Single && g.ally.active) {
+        p.setOpacity(g.ally.invincible && g.ally.invincible%10 < 5 ? 0.42 : 1);
+        blit(p, RoleAlly, allyPlane, lerped(g.ally.prev, g.ally.pos, alpha).toPointF(), 50,
+             12 * (g.ally.prevTilt + (g.ally.tilt - g.ally.prevTilt) * alpha), 2);
         p.setOpacity(1);
     }
     const auto playerPos = lerped(g.prevPlayer, g.player, alpha).toPointF();

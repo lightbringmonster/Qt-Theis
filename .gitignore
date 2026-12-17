@@ -1,4 +1,5 @@
 .qtcreator/
+.v2c/
 *.user*
 build*/
 cmake-build-*/
@@ -14,6 +15,7 @@ __pycache__/
 *.dll
 *.o
 *.obj
+*.class
 release/
 screenshots/
 .DS_Store

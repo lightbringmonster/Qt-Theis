@@ -1,0 +1,93 @@
+#pragma once
+
+#include "GameEngine.h"
+#include <QJsonObject>
+#include <QMap>
+#include <QObject>
+#include <QPointer>
+#include <QTcpServer>
+#include <QTcpSocket>
+
+// 房主传给玩家的开局参数。inputDelay 是两台电脑提前交换的帧数。
+struct OnlineConfig {
+    int allyDurability = 3;
+    int allyRespawnSeconds = 5;
+    int inputDelay = 4;
+};
+
+// 双人合作联机：局域网由房主监听，服务器联机由轻量中继按房间号配对。
+// 配对后的游戏同步采用确定性锁步：只交换每帧按键，两端各自运行 GameEngine。
+class OnlineSession : public QObject {
+    Q_OBJECT
+public:
+    explicit OnlineSession(QObject *parent = nullptr);
+    ~OnlineSession() override;
+
+    bool hostLan(quint16 port, const OnlineConfig &config);
+    bool joinLan(const QString &host, quint16 port, const QString &roomCode);
+    bool hostServer(const QString &host, quint16 port, const OnlineConfig &config);
+    bool joinServer(const QString &host, quint16 port, const QString &roomCode);
+
+    void begin();
+    void abort();
+    bool isRunning() const { return state_ == State::Running; }
+    bool isActive() const { return state_ != State::Idle; }
+    bool isHost() const { return isHost_; }
+    quint16 listeningPort() const { return server_.serverPort(); }
+
+    // 只有在两端下一帧的输入都到齐时才返回 true，并给出这一帧的两个玩家输入。
+    bool tryStep(const Input &localSample, Input *playerInput, Input *allyInput, quint64 *tick);
+    void sendChecksum(quint64 tick, quint64 checksum);
+
+signals:
+    void statusChanged(const QString &status);
+    void roomCreated(const QString &roomCode);
+    void matched(const OnlineConfig &config, bool isHost);
+    void desync(quint64 tick);
+    void error(const QString &message);
+
+private:
+    enum class State {
+        Idle, Connecting, Relay, Listening, WaitHello, WaitStart, WaitReady, Matched, Running
+    };
+    enum class Role { LanHost, LanGuest, ServerHost, ServerGuest };
+
+    void resetConnection();
+    void fail(const QString &message);
+    void setStatus(const QString &text);
+    void attachSocket(QTcpSocket *socket, bool outgoing);
+    void onNewConnection();
+    void onConnected();
+    void onReadyRead();
+    void onSocketError();
+    void onSocketDisconnected();
+    void processLine(const QByteArray &line);
+    void processRelayLine(const QString &line);
+    void processPeerMessage(const QJsonObject &object);
+    void sendJson(const QJsonObject &object);
+    void sendText(const QByteArray &line);
+    void sendHello();
+    void sendStart();
+    void sendInput(quint64 tick, const Input &input);
+    void handleHello(const QJsonObject &object);
+    void handleStart(const QJsonObject &object);
+    void handleReady(const QJsonObject &object);
+    void handleInput(const QJsonObject &object);
+    void handleChecksum(const QJsonObject &object);
+    static int encodeInput(const Input &input);
+    static Input decodeInput(int bits);
+
+    Role role_ = Role::LanHost;
+    State state_ = State::Idle;
+    bool isHost_ = false;
+    OnlineConfig config_;
+    QString roomCode_;
+    QTcpServer server_;
+    QPointer<QTcpSocket> socket_;
+    QByteArray readBuffer_;
+    QMap<quint64, Input> localInputs_;
+    QMap<quint64, Input> remoteInputs_;
+    QMap<quint64, quint64> localChecksums_;
+    QMap<quint64, quint64> remoteChecksums_;
+    quint64 nextTick_ = 0;
+};

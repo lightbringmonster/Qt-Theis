@@ -1,4 +1,5 @@
 #include "AutoPlay.h"
+#include "AllyAI.h"
 #include "BulletPattern.h"
 #include <QElapsedTimer>
 #include <QtTest/QtTest>
@@ -210,6 +211,81 @@ private slots:
             QVERIFY(e.bullets.size() >= 1200 && e.lives == 3);
         }
         qInfo() << "1200+ bullets, logic only, mean ms/step" << ns / (1e6 * runs * steps);
+    }
+
+    void allyDuo()
+    {
+        GameEngine e;
+        e.mode = GameMode::DuoLocal;
+        e.allySettings.durability = 2;
+        e.allySettings.respawnFrames = 120;
+        e.reset();
+        QVERIFY(e.ally.active);
+        QCOMPARE(e.ally.durability, 2);
+        QCOMPARE(e.lives, 3);
+
+        LocalRuleAI ai;
+        bool allyShot = false;
+        for (int i = 0; i < 40; ++i) {
+            e.step({}, ai.next(e));
+            for (const auto &shot : e.shots)
+                allyShot |= shot.ally;
+        }
+        QVERIFY(allyShot);
+
+        // 友机受击只消耗自己的耐久；玩家生命和擦弹不受影响。
+        e.bullets.clear();
+        e.ally.pos = {240, 600};
+        e.bullets.append({e.ally.pos, {}});
+        e.step({}, {});
+        QCOMPARE(e.ally.durability, 1);
+        QCOMPARE(e.lives, 3);
+        QCOMPARE(e.graze, 0);
+        QVERIFY(e.ally.invincible > 0);
+
+        // 无敌期间不会因为同一位置的子弹连续扣耐久。
+        e.bullets.append({e.ally.pos, {}});
+        e.step({}, {});
+        QCOMPARE(e.ally.durability, 1);
+
+        // 耐久归零后友机退场，玩家仍可继续游戏，并且只按配置的帧数等待。
+        e.ally.invincible = 0;
+        e.bullets.append({e.ally.pos, {}});
+        e.step({}, {});
+        QCOMPARE(e.ally.durability, 0);
+        QVERIFY(!e.ally.active);
+        QCOMPARE(e.ally.respawn, 120);
+        QCOMPARE(e.lives, 3);
+
+        e.invincible = 10000; // 倒计时期间用无敌隔离与友机无关的弹幕
+        for (int i = 0; i < 119; ++i)
+            e.step({}, {});
+        QVERIFY(!e.ally.active);
+        e.step({}, {});
+        QVERIFY(e.ally.active);
+        QCOMPARE(e.ally.durability, 2);
+        QVERIFY(e.ally.invincible > 0);
+
+        // 单机路径不启用友机，也不把玩家子弹标记为友机弹。
+        GameEngine single;
+        single.reset();
+        QCOMPARE(single.mode, GameMode::Single);
+        single.step({});
+        QVERIFY(!single.ally.active);
+        for (const auto &shot : single.shots)
+            QVERIFY(!shot.ally);
+    }
+
+    void duoAutoplay()
+    {
+        GameEngine e;
+        e.mode = GameMode::DuoLocal;
+        e.reset();
+        LocalRuleAI ai;
+        while (!e.finished && e.frame < 300 * GameEngine::Fps)
+            e.step(autoPlay(e), ai.next(e));
+        QVERIFY(e.finished);
+        QVERIFY(e.cleared);
     }
 };
 

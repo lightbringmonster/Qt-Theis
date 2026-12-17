@@ -1,7 +1,10 @@
 #pragma once
+#include "AllyAI.h"
 #include "AudioManager.h"
 #include "DatabaseManager.h"
 #include "GameWidget.h"
+#include "LeaderboardClient.h"
+#include "OnlineSession.h"
 #include <QElapsedTimer>
 #include <QMainWindow>
 #include <QSet>
@@ -12,6 +15,11 @@
 class QSlider;
 class QStackedWidget;
 class QTableView;
+class QLabel;
+class QLineEdit;
+class QPushButton;
+class QTableWidget;
+class LLMAI;
 
 // SQL 返回的整数保持原义。展示层单独处理时长、状态与高分配色。
 class RecordModel : public QSqlQueryModel {
@@ -33,7 +41,7 @@ protected:
 
 private:
     friend class UiTest;
-    enum Page { Home, Playing, Paused, Settings, Records, About, Result };
+    enum Page { Home, Playing, Paused, Settings, Records, About, Result, Network, Leaderboard };
     Page page = Home, backPage = Home;
     QStackedWidget *stack;
     QWidget *menu;
@@ -48,6 +56,31 @@ private:
     QSet<int> held;
     bool bomb = false, newBest = false;
     QSettings prefs;
+    GameMode gameMode = GameMode::Single;
+    int allyDurability = 3, allyRespawnSeconds = 5;
+    bool lowHealthAnnounced = false;
+    LocalRuleAI allyAI;
+    LLMAI *llm = nullptr;
+    OnlineSession *online = nullptr;
+    LeaderboardClient *leaderboard = nullptr;
+    bool onlineActive = false;
+    QWidget *networkPage = nullptr;
+    QLabel *networkStatus = nullptr;
+    QWidget *leaderboardPage = nullptr;
+    QWidget *leaderboardLoginPane = nullptr;
+    QLineEdit *leaderboardUserEdit = nullptr;
+    QLineEdit *leaderboardPasswordEdit = nullptr;
+    QPushButton *leaderboardLoginButton = nullptr;
+    QPushButton *leaderboardRegisterButton = nullptr;
+    QPushButton *leaderboardLogoutButton = nullptr;
+    QPushButton *leaderboardRefreshButton = nullptr;
+    QPushButton *leaderboardUploadButton = nullptr;
+    QLabel *leaderboardAccountLabel = nullptr;
+    QLabel *leaderboardStatusLabel = nullptr;
+    QTableWidget *leaderboardTable = nullptr;
+    QString resultNotice;
+    bool resultNoticeError = false;
+    bool leaderboardUploadPending = false;
     AudioManager audio;
     DatabaseManager db;
     RecordModel model;
@@ -58,10 +91,23 @@ private:
 
     void switchTo(Page next);
     void startGame();
+    void startOnlineGame(const OnlineConfig &config);
+    void uploadCurrentScore();
+    void buildNetworkPage();
+    void buildLeaderboardPage();
+    void setNetworkStatus(const QString &text, bool error = false);
+    void refreshLeaderboardAccount();
+    void setLeaderboardStatus(const QString &text, bool error = false);
+    void loadLeaderboard(const QString &doneMessage = QString());
+    void submitLeaderboardAuth(bool registering);
+    void uploadPendingScore();
     void tick();
     void advance(const Input &input);
     void finishGame();
+    void allyEvent(AllyEvent event);
     void applySettings(bool fullscreen);
+    void configureAI();
+    QString aiConfigStatus() const;
     void refreshRecords();
     void select(int item);
     void activate(int direction = 0);
