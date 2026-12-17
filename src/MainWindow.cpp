@@ -170,12 +170,13 @@ MainWindow::MainWindow(const QString &dataDir)
             menu->update();
     });
     online = new OnlineSession(this);
-    connect(online, &OnlineSession::desync, this, [this](quint64) {
+    online->setDataDirectory(dataDir);
+    connect(online, &OnlineSession::desync, this, [this](quint64 tick) {
         if (!onlineActive)
             return;
         onlineActive = false;
         online->abort();
-        warning = QStringLiteral("联机不同步，对局已中止");
+        warning = QStringLiteral("联机不同步（第 %1 帧），对局已中止").arg(tick);
         switchTo(Home);
     });
     connect(online, &OnlineSession::error, this, [this](const QString &message) {
@@ -1026,7 +1027,8 @@ void MainWindow::tick()
                 finishGame();
                 break;
             }
-            if (tick % 60 == 0)
+            // 校验间隔 30 帧：更早暴露不同步，也缩短定位问题的范围。
+            if (tick % 30 == 0)
                 online->sendChecksum(tick, e.stateChecksum());
         }
     } else {

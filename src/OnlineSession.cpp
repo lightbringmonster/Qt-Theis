@@ -1,10 +1,13 @@
 #include "OnlineSession.h"
 
+#include <QDateTime>
+#include <QFile>
 #include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QNetworkInterface>
 #include <QRandomGenerator>
+#include <QTextStream>
 
 #include <algorithm>
 
@@ -563,6 +566,9 @@ void OnlineSession::processPeerMessage(const QJsonObject &object)
         handlePong(object);
     } else if (type == QStringLiteral("slack") && state_ == State::Running) {
         handleSlack(object);
+    } else if (type == QStringLiteral("desync")
+               && (state_ == State::Running || state_ == State::Matched)) {
+        handleDesync(object);
     } else if (type == QStringLiteral("hello") && isHost_ && state_ == State::WaitHello) {
         // 中继配对后的握手直接走对局连接；局域网的等待握手在 readHandshake 单独处理。
         handleHello(object, socket_);
@@ -588,6 +594,7 @@ void OnlineSession::handleHello(const QJsonObject &object, QTcpSocket *peer)
 {
     const int version = object.value("version").toInt(-1);
     const QString code = object.value("code").toString();
+    peerBuild_ = object.value("build").toString();
     QString problem;
     if (version != ProtocolVersion)
         problem = QStringLiteral("双方版本不一致，请更新到同一版本");
@@ -621,6 +628,7 @@ void OnlineSession::handleStart(const QJsonObject &object)
     const int durability = object.value("allyDurability").toInt(0);
     const int respawn = object.value("allyRespawnSeconds").toInt(0);
     const int delay = object.value("inputDelay").toInt(0);
+    peerBuild_ = peerBuild;
     if (version != ProtocolVersion) {
         fail(QStringLiteral("双方版本不一致，请更新到同一版本"));
         return;
@@ -695,7 +703,7 @@ void OnlineSession::handleChecksum(const QJsonObject &object)
         localChecksums_.erase(local);
         remoteChecksums_.remove(t);
         if (localHash != remote)
-            emit desync(t);
+            failDesync(t, localHash, remote);
     }
 }
 
@@ -808,7 +816,7 @@ void OnlineSession::sendChecksum(quint64 tick, quint64 checksum)
             const quint64 localHash = local.value();
             localChecksums_.erase(local);
             if (localHash != remoteHash)
-                emit desync(tick);
+                failDesync(tick, localHash, remoteHash);
         }
     }
 }
@@ -855,6 +863,63 @@ void OnlineSession::handlePong(const QJsonObject &object)
 }
 
 // 每 2 秒向对端报告一次输入到达余量：这 2 秒内 slack 的最小值换算成帧数。
+// 不同步：本机先留下诊断记录，再通知对端帧号并断开；两端都给出明确提示。
+void OnlineSession::failDesync(quint64 tick, quint64 localHash, quint64 remoteHash)
+{
+    if (state_ != State::Running && state_ != State::Matched)
+        return;
+    writeDesyncLog(tick, QString::number(localHash, 16), QString::number(remoteHash, 16));
+    QJsonObject object;
+    object.insert("type", "desync");
+    object.insert("tick", int(tick));
+    sendJson(object);
+    if (socket_ && socket_->state() == QAbstractSocket::ConnectedState) {
+        socket_->flush();
+        QTcpSocket *socket = socket_;
+        socket_ = nullptr;
+        socket->disconnect(this);
+        connect(socket, &QTcpSocket::disconnected, socket, &QTcpSocket::deleteLater);
+        socket->disconnectFromHost();
+    }
+    resetConnection();
+    emit desync(tick);
+}
+
+// 对端先发现了不同步：记录本机能看到的校验值（对端校验值未知），并给出同样的提示。
+void OnlineSession::handleDesync(const QJsonObject &object)
+{
+    const int tick = object.value("tick").toInt(-1);
+    QString localHash = QStringLiteral("-");
+    if (tick >= 0) {
+        const auto it = localChecksums_.constFind(quint64(tick));
+        if (it != localChecksums_.cend())
+            localHash = QString::number(it.value(), 16);
+    }
+    writeDesyncLog(tick < 0 ? 0 : quint64(tick), localHash, QStringLiteral("-"));
+    resetConnection();
+    emit desync(tick < 0 ? 0 : quint64(tick));
+}
+
+// 每次不同步追加一行：时间、帧号、两端校验值、两端构建标识、当前输入延迟。
+void OnlineSession::writeDesyncLog(quint64 tick, const QString &localHash,
+                                   const QString &remoteHash)
+{
+    if (dataDirectory_.isEmpty())
+        return;
+    QFile file(dataDirectory_ + QStringLiteral("/desync.log"));
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+        return;
+    QTextStream stream(&file);
+    stream << QDateTime::currentDateTime().toString(Qt::ISODateWithMs)
+           << " tick=" << tick
+           << " local=" << localHash
+           << " remote=" << remoteHash
+           << " localBuild=" << build()
+           << " peerBuild=" << (peerBuild_.isEmpty() ? QStringLiteral("-") : peerBuild_)
+           << " inputDelay=" << config_.inputDelay
+           << '\n';
+}
+
 void OnlineSession::onSlackReport()
 {
     if (state_ != State::Running)

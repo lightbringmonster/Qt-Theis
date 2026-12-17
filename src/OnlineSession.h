@@ -34,8 +34,7 @@ public:
     // port 传 0 表示监听任意可用端口；roomName 随宣告广播给加入方。
     // discoveryPort/beaconPort 仅测试中使用，默认都是 DiscoveryPort。
     bool hostLan(quint16 port, const OnlineConfig &config, const QString &roomName = QString(),
-                 quint16 discoveryPort = DiscoveryPort, quint16 beaconPort = DiscoveryPort);
-    bool joinLan(const QString &host, quint16 port, const QString &roomCode);
+                 quint16 discoveryPort = DiscoveryPort, quint16 beaconPort = DiscoveryPort);    bool joinLan(const QString &host, quint16 port, const QString &roomCode);
     bool hostServer(const QString &host, quint16 port, const OnlineConfig &config);
     bool joinServer(const QString &host, quint16 port, const QString &roomCode);
 
@@ -53,6 +52,9 @@ public:
     bool isHost() const { return isHost_; }
     quint16 listeningPort() const { return server_.serverPort(); }
     QString roomCode() const { return roomCode_; }
+
+    // desync.log 的写入目录（应用数据目录），由 MainWindow 注入。
+    void setDataDirectory(const QString &path) { dataDirectory_ = path; }
 
     // 对局中最近 10 次往返时延的平均值（毫秒）；尚无样本时返回 -1。
     int rttMsec() const;
@@ -143,6 +145,9 @@ private:
     void handlePing(const QJsonObject &object);
     void handlePong(const QJsonObject &object);
     void handleSlack(const QJsonObject &object);
+    void handleDesync(const QJsonObject &object);
+    void failDesync(quint64 tick, quint64 localHash, quint64 remoteHash);
+    void writeDesyncLog(quint64 tick, const QString &localHash, const QString &remoteHash);
     void onSlackReport();
     void flushDelayedSends();
     // 局域网发现：宣告、探测与房间余量回收。
@@ -166,6 +171,8 @@ private:
     OnlineConfig config_;
     QString roomCode_;
     QString buildOverride_;
+    QString dataDirectory_;
+    QString peerBuild_;
     QTcpServer server_;
     QPointer<QTcpSocket> socket_;
     QByteArray readBuffer_;

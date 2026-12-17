@@ -23,18 +23,27 @@ private slots:
         QString roomCode;
         bool hostMatched = false, guestMatched = false;
         bool hostDesync = false, guestDesync = false;
+        quint64 hostDesyncTick = 0, guestDesyncTick = 0;
         OnlineConfig hostConfig, guestConfig;
         QStringList errors;
+        QTemporaryDir hostDir, guestDir;
+        QVERIFY(hostDir.isValid() && guestDir.isValid());
+        host.setDataDirectory(hostDir.path());
+        guest.setDataDirectory(guestDir.path());
         connect(&host, &OnlineSession::roomCreated, &host,
                 [&](const QString &code) { roomCode = code; });
         connect(&host, &OnlineSession::matched, &host,
                 [&](const OnlineConfig &config, bool) { hostConfig = config; hostMatched = true; });
         connect(&guest, &OnlineSession::matched, &guest,
                 [&](const OnlineConfig &config, bool) { guestConfig = config; guestMatched = true; });
-        connect(&host, &OnlineSession::desync, &host,
-                [&](quint64) { hostDesync = true; });
-        connect(&guest, &OnlineSession::desync, &guest,
-                [&](quint64) { guestDesync = true; });
+        connect(&host, &OnlineSession::desync, &host, [&](quint64 tick) {
+            hostDesync = true;
+            hostDesyncTick = tick;
+        });
+        connect(&guest, &OnlineSession::desync, &guest, [&](quint64 tick) {
+            guestDesync = true;
+            guestDesyncTick = tick;
+        });
         connect(&host, &OnlineSession::error, &host,
                 [&](const QString &message) { errors << "host: " + message; });
         connect(&guest, &OnlineSession::error, &guest,
@@ -101,6 +110,23 @@ private slots:
         host.sendChecksum(123, 0xAAAAULL);
         guest.sendChecksum(123, 0xBBBBULL);
         QTRY_VERIFY_WITH_TIMEOUT(hostDesync && guestDesync, 3000);
+        // 不同步提示带帧号；两端各留一行 desync.log，校验值互相吻合。
+        QCOMPARE(hostDesyncTick, quint64(123));
+        QCOMPARE(guestDesyncTick, quint64(123));
+        QFile hostLog(hostDir.path() + QStringLiteral("/desync.log"));
+        QFile guestLog(guestDir.path() + QStringLiteral("/desync.log"));
+        QVERIFY(hostLog.open(QIODevice::ReadOnly | QIODevice::Text));
+        QVERIFY(guestLog.open(QIODevice::ReadOnly | QIODevice::Text));
+        const QString hostLine = QString::fromUtf8(hostLog.readAll());
+        const QString guestLine = QString::fromUtf8(guestLog.readAll());
+        QVERIFY(hostLine.contains(QStringLiteral("tick=123")));
+        QVERIFY(hostLine.contains(QStringLiteral("local=aaaa")));
+        QVERIFY(hostLine.contains(QStringLiteral("remote=bbbb")));
+        QVERIFY(guestLine.contains(QStringLiteral("tick=123")));
+        QVERIFY(guestLine.contains(QStringLiteral("local=bbbb")));
+        QVERIFY(guestLine.contains(QStringLiteral("remote=aaaa")));
+        QCOMPARE(hostLine.count(QLatin1Char('\n')), 1);
+        QCOMPARE(guestLine.count(QLatin1Char('\n')), 1);
         host.abort();
         guest.abort();
     }

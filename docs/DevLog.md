@@ -39,6 +39,20 @@
 - 测试：`NetworkTest` 新增 `adaptiveDelayRules`（用 `sendTestSlack` 合成报告验证全部调整规则与钳位）、`adaptiveDelayLatency`（按 60 帧节奏推进双端引擎：回环保持 2 帧；host→guest 注入 100ms 发送延迟后余量报告驱动其升到 8–10 帧、等待停止；恢复后 6 秒内回落 2 帧；全程帧号连续、无 desync、两端校验一致）。测试钩子：`setTestSendDelay` / `setTestSlackInterval` / `sendTestSlack`。
 - 说明：与任务书公式的差异——任务书写"目标 = clamp(本端延迟 − frames + 3, 2, 10)"并要求回环降到 2 帧保持；按该公式均衡点恒为"网络耗时 + 3 ≥ 3 帧"，回环永远到不了 2。实现改为：余量为 0（等待过）时按 +3 跳升，有余量时按 +2 均衡，两组验收（回环 2 帧、单向 100ms 升到 9 帧左右）都能满足。
 
+### T5 不同步诊断
+
+- **通知对端**：任一端发现校验值不一致时，先发送 `{"type":"desync","tick":<帧号>}` 再优雅断开；对端收到后提示"联机不同步（第 N 帧），对局已中止"，本机自检一侧提示同样带帧号，不再显示"连接已断开"。两端同时自检时各自走同一流程，互不冲突。
+- **诊断记录**：在本机数据目录追加 `desync.log`，每行包含时间（ISO 毫秒）、帧号、两端校验值（对端通知一侧的对端校验值记 `-`）、两端构建标识、当前输入延迟。数据目录由 `MainWindow` 经 `setDataDirectory()` 注入。
+- **校验间隔** 60 帧 → 30 帧（`MainWindow::tick`），更早暴露问题。
+- 测试：`lanLockstep` 的不同步断言升级为校验两端 `desync` 信号都携带帧号 123，且两端 `desync.log` 各有一行、校验值互相吻合（`local=aaaa remote=bbbb` / `local=bbbb remote=aaaa`）。全套 NetworkTest、UiTest 通过。
+
+### V2.0 小结
+
+- 按任务书完成 T1–T5；T6（输入改走 UDP）按任务书要求待 T4 实测数据后再决定。
+- 全套 CTest 通过：`EngineTest`、`DataTest`、`LLMTest`、`NetworkTest`（14 例）、`LeaderboardTest`、`UiTest`（15 例）。
+- 协议版本升至 2，新增消息：`ping`/`pong`、`bye`、`desync`、`slack`；`hello`/`start` 增加 `build` 字段；局域网新增 19010/UDP 的 `beacon`/`probe`。中继只改了配对后的读写超时（60 秒）。
+- 待真机实测：两台物理机在同一网段的自动发现与加入、拔网线 10–15 秒提示、Wi-Fi/公网下的卡顿率（决定是否实施 T6）。
+
 ## 2026-12-16 · 双人 AI 友机与千问 LLM 增强
 
 ### 目标
