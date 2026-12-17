@@ -10,8 +10,9 @@
 
 namespace {
 constexpr int ProtocolVersion = 2;
-constexpr int LanInputDelay = 4;
-constexpr int ServerInputDelay = 6;
+// 自适应输入延迟的初始值：局域网 2 帧，服务器 4 帧。
+constexpr int LanInputDelay = 2;
+constexpr int ServerInputDelay = 4;
 constexpr int MaxLineBytes = 64 * 1024;
 // 房主最多同时保留 4 个等待握手的连接，超时或校验失败只断开自己。
 constexpr int MaxHandshakes = 4;
@@ -43,6 +44,7 @@ OnlineSession::OnlineSession(QObject *parent) : QObject(parent)
     connect(&beaconTimer_, &QTimer::timeout, this, &OnlineSession::sendBeacon);
     connect(&pruneTimer_, &QTimer::timeout, this, &OnlineSession::pruneRooms);
     connect(&probeTimer_, &QTimer::timeout, this, &OnlineSession::sendProbe);
+    connect(&slackTimer_, &QTimer::timeout, this, &OnlineSession::onSlackReport);
     connect(&probeTimeout_, &QTimer::timeout, this, [this] {
         if (!probing_)
             return;
@@ -62,6 +64,7 @@ void OnlineSession::resetConnection()
 {
     state_ = State::Idle;
     heartbeat_.stop();
+    slackTimer_.stop();
     stopDiscovery();
     server_.close();
     while (server_.hasPendingConnections()) {
@@ -90,7 +93,14 @@ void OnlineSession::resetConnection()
     localChecksums_.clear();
     remoteChecksums_.clear();
     rttSamples_.clear();
+    waitedTicks_.clear();
+    arriveMs_.clear();
+    delayedSends_.clear();
     lastPeerMessageMs_ = 0;
+    minSlackMs_ = NoSlackSample;
+    waitedAny_ = false;
+    warmupTicks_ = 0;
+    pendingDelay_ = 0;
     nextTick_ = 0;
 }
 
@@ -488,8 +498,14 @@ void OnlineSession::processRelayLine(const QString &line)
 
 void OnlineSession::sendText(const QByteArray &line)
 {
-    if (socket_ && !muted_)
-        socket_->write(line);
+    if (socket_ && !muted_) {
+        if (testSendDelayMs_ > 0) {
+            delayedSends_.append({line, clock_.elapsed() + testSendDelayMs_});
+            QTimer::singleShot(int(testSendDelayMs_) + 5, this, &OnlineSession::flushDelayedSends);
+        } else {
+            socket_->write(line);
+        }
+    }
 }
 
 void OnlineSession::sendJson(const QJsonObject &object)
@@ -545,6 +561,8 @@ void OnlineSession::processPeerMessage(const QJsonObject &object)
         handlePing(object);
     } else if (type == QStringLiteral("pong") && state_ == State::Running) {
         handlePong(object);
+    } else if (type == QStringLiteral("slack") && state_ == State::Running) {
+        handleSlack(object);
     } else if (type == QStringLiteral("hello") && isHost_ && state_ == State::WaitHello) {
         // 中继配对后的握手直接走对局连接；局域网的等待握手在 readHandshake 单独处理。
         handleHello(object, socket_);
@@ -622,7 +640,8 @@ void OnlineSession::handleStart(const QJsonObject &object)
     }
     config_.allyDurability = durability;
     config_.allyRespawnSeconds = respawn;
-    config_.inputDelay = delay;
+    // 延迟由各端自己决定：加入方按自己的网络类型取初始值。
+    config_.inputDelay = role_ == Role::LanGuest ? LanInputDelay : ServerInputDelay;
     state_ = State::Matched;
     // 已经加入房间：不再收集宣告。
     stopDiscovery();
@@ -654,6 +673,8 @@ void OnlineSession::handleInput(const QJsonObject &object)
         return;
     if (remoteInputs_.contains(t))
         return;
+    // 到达时刻用于计算余量：对端据此调整它的发送延迟。
+    arriveMs_.insert(t, clock_.elapsed());
     remoteInputs_.insert(t, decodeInput(bits));
 }
 
@@ -700,17 +721,30 @@ void OnlineSession::begin()
     }
     lastPeerMessageMs_ = clock_.elapsed();
     heartbeat_.start(HeartbeatIntervalMs);
+    minSlackMs_ = NoSlackSample;
+    waitedAny_ = false;
+    pendingDelay_ = 0;
+    // 开局预发的 d 帧不属于流水线余量，不参与自适应统计。
+    warmupTicks_ = quint64(config_.inputDelay);
+    slackTimer_.start(int(slackIntervalMs_));
     setStatus(QStringLiteral("对局开始"));
 }
 
+// 确定性锁步推进一帧。本端按键发往第 t+d 帧（d 为本端延迟，发送方自行决定），
+// 缺对端输入时返回 false 并把这一帧记为“等待过”，供余量报告使用。
 bool OnlineSession::tryStep(const Input &localSample, Input *playerInput,
                             Input *allyInput, quint64 *tick)
 {
     if (state_ != State::Running || !playerInput || !allyInput || !tick)
         return false;
     const quint64 t = nextTick_;
-    if (!localInputs_.contains(t) || !remoteInputs_.contains(t))
+    if (!localInputs_.contains(t) || !remoteInputs_.contains(t)) {
+        if (t >= warmupTicks_) {
+            waitedTicks_.insert(t);
+            waitedAny_ = true;
+        }
         return false;
+    }
     const Input local = localInputs_.take(t);
     const Input remote = remoteInputs_.take(t);
     if (isHost_) {
@@ -722,9 +756,36 @@ bool OnlineSession::tryStep(const Input &localSample, Input *playerInput,
     }
     *tick = t;
     ++nextTick_;
-    const quint64 future = t + quint64(config_.inputDelay);
-    localInputs_.insert(future, localSample);
-    sendInput(future, localSample);
+
+    // 新延迟在帧边界生效：把 t+1 到 t+新d 中尚无输入的帧补发当前按键，保证对端不会缺输入。
+    // 已排定的帧（延迟调小后仍要用的旧样本）不能覆盖，否则两端会用到不同的输入。
+    if (pendingDelay_ > 0 && pendingDelay_ != config_.inputDelay) {
+        config_.inputDelay = pendingDelay_;
+        pendingDelay_ = 0;
+    }
+    for (int fill = 1; fill <= config_.inputDelay; ++fill) {
+        const quint64 future = t + quint64(fill);
+        if (localInputs_.contains(future))
+            continue;
+        localInputs_.insert(future, localSample);
+        sendInput(future, localSample);
+    }
+
+    // 余量 = 实际推进时刻 − 对端输入到达时刻；等待过的帧记 0。
+    // 开局预发的帧不计入：它们的到达时刻不属于流水线节奏。
+    if (t >= warmupTicks_) {
+        qint64 slack = 0;
+        if (!waitedTicks_.contains(t)) {
+            const auto arrive = arriveMs_.constFind(t);
+            if (arrive != arriveMs_.cend())
+                slack = qMax<qint64>(0, clock_.elapsed() - arrive.value());
+        }
+        waitedTicks_.remove(t);
+        if (slack < minSlackMs_)
+            minSlackMs_ = slack;
+    }
+    waitedTicks_.remove(t);
+    arriveMs_.remove(t);
     return true;
 }
 
@@ -791,6 +852,65 @@ void OnlineSession::handlePong(const QJsonObject &object)
     rttSamples_.append(rtt);
     while (rttSamples_.size() > RttSampleCount)
         rttSamples_.removeFirst();
+}
+
+// 每 2 秒向对端报告一次输入到达余量：这 2 秒内 slack 的最小值换算成帧数。
+void OnlineSession::onSlackReport()
+{
+    if (state_ != State::Running)
+        return;
+    if (!waitedAny_ && minSlackMs_ == NoSlackSample)
+        return;  // 这段时间没有推进任何帧，维持上一次的报告
+    const double frameMs = 1000.0 / GameEngine::Fps;
+    const int frames = waitedAny_ ? 0
+        : qRound(qMax<qint64>(0, minSlackMs_) / frameMs);
+    waitedAny_ = false;
+    minSlackMs_ = NoSlackSample;
+    QJsonObject object;
+    object.insert("type", "slack");
+    object.insert("frames", frames);
+    sendJson(object);
+}
+
+// 余量决定发送延迟：目标 ≈ 这个方向的网络耗时 + 安全余量。
+// 余量为 0（发生过等待）直接跳到“延迟 + 3”；有余量时向目标每次最多移动 1 帧，均衡点约在 2 帧余量。
+void OnlineSession::handleSlack(const QJsonObject &object)
+{
+    if (state_ != State::Running)
+        return;
+    const int frames = object.value("frames").toInt(0);
+    const int delay = config_.inputDelay;
+    int target = frames > 0 ? delay - frames + 2 : delay - frames + 3;
+    if (frames > 0) {
+        if (target > delay)
+            target = delay + 1;
+        else if (target < delay)
+            target = delay - 1;
+    }
+    pendingDelay_ = qBound(MinInputDelay, target, MaxInputDelay);
+}
+
+void OnlineSession::sendTestSlack(int frames)
+{
+    QJsonObject object;
+    object.insert("type", "slack");
+    object.insert("frames", frames);
+    handleSlack(object);
+}
+
+// 测试钩子：本端发送延迟指定毫秒，模拟单向网络耗时。到期后按原顺序写出。
+void OnlineSession::flushDelayedSends()
+{
+    const qint64 now = clock_.elapsed();
+    while (!delayedSends_.isEmpty() && delayedSends_.first().dueMs <= now) {
+        if (socket_ && !muted_)
+            socket_->write(delayedSends_.takeFirst().line);
+        else
+            delayedSends_.takeFirst();
+    }
+    if (!delayedSends_.isEmpty())
+        QTimer::singleShot(int(delayedSends_.first().dueMs - now) + 5, this,
+                           &OnlineSession::flushDelayedSends);
 }
 
 void OnlineSession::startDiscovery(quint16 discoveryPort)

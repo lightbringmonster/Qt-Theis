@@ -399,6 +399,191 @@ private slots:
         QVERIFY(!guest.isActive());
     }
 
+    // 用合成余量报告直接验证延迟调整规则（不依赖真实网络节奏）。
+    void adaptiveDelayRules()
+    {
+        OnlineSession host, guest;
+        OnlineConfig requested;
+        QString roomCode;
+        QStringList errors;
+        connect(&host, &OnlineSession::roomCreated, &host,
+                [&](const QString &code) { roomCode = code; });
+        connect(&host, &OnlineSession::error, &host,
+                [&](const QString &message) { errors << "host: " + message; });
+        connect(&guest, &OnlineSession::error, &guest,
+                [&](const QString &message) { errors << "guest: " + message; });
+        QVERIFY(host.hostLan(0, requested));
+        QVERIFY(guest.joinLan(QStringLiteral("127.0.0.1"), host.listeningPort(), roomCode));
+        bool guestMatched = false, hostMatched = false;
+        connect(&guest, &OnlineSession::matched, &guest,
+                [&](const OnlineConfig &, bool) { guestMatched = true; });
+        connect(&host, &OnlineSession::matched, &host,
+                [&](const OnlineConfig &, bool) { hostMatched = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(guestMatched, 3000);
+        guest.begin();
+        QTRY_VERIFY_WITH_TIMEOUT(hostMatched, 3000);
+        host.begin();
+        QCOMPARE(host.inputDelayFrames(), 2);
+        QCOMPARE(guest.inputDelayFrames(), 2);
+
+        const Input inA{true, false, true, false, false, false};
+        const Input inB{false, true, false, false, true, false};
+        auto pump = [&inA, &inB](OnlineSession &a, OnlineSession &b, int pairs) {
+            for (int i = 0; i < pairs; ++i) {
+                Input p, al;
+                quint64 t = 0;
+                if (!a.tryStep(inA, &p, &al, &t))
+                    QTest::qWait(2);
+                b.tryStep(inB, &p, &al, &t);
+            }
+        };
+        // 余量充足时不上升（目标被钳在 2 帧）。
+        host.sendTestSlack(5);
+        pump(host, guest, 4);
+        QCOMPARE(host.inputDelayFrames(), 2);
+        // 余量为 0（发生过等待）时直接跳到“延迟 + 3”。
+        host.sendTestSlack(0);
+        pump(host, guest, 4);
+        QCOMPARE(host.inputDelayFrames(), 5);
+        host.sendTestSlack(0);
+        pump(host, guest, 4);
+        QCOMPARE(host.inputDelayFrames(), 8);
+        host.sendTestSlack(0);
+        pump(host, guest, 4);
+        QCOMPARE(host.inputDelayFrames(), 10);
+        // 有余量时向目标每次最多移动 1 帧，均衡点约在网络耗时 + 2。
+        host.sendTestSlack(3);
+        pump(host, guest, 4);
+        QCOMPARE(host.inputDelayFrames(), 9);
+        host.sendTestSlack(9);
+        pump(host, guest, 4);
+        QCOMPARE(host.inputDelayFrames(), 8);
+        // 加入方的延迟不受对端余量报告影响。
+        QCOMPARE(guest.inputDelayFrames(), 2);
+        QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QStringLiteral("; "))));
+        host.abort();
+        guest.abort();
+    }
+
+    // 用测试钩子模拟单向 100ms 发送延迟，验证真实余量报告驱动的自适应行为。
+    void adaptiveDelayLatency()
+    {
+        OnlineSession host, guest;
+        OnlineConfig requested;
+        QString roomCode;
+        QStringList errors;
+        bool hostDesync = false, guestDesync = false;
+        connect(&host, &OnlineSession::roomCreated, &host,
+                [&](const QString &code) { roomCode = code; });
+        connect(&host, &OnlineSession::error, &host,
+                [&](const QString &message) { errors << "host: " + message; });
+        connect(&guest, &OnlineSession::error, &guest,
+                [&](const QString &message) { errors << "guest: " + message; });
+        connect(&host, &OnlineSession::desync, &host, [&](quint64) { hostDesync = true; });
+        connect(&guest, &OnlineSession::desync, &guest, [&](quint64) { guestDesync = true; });
+        QVERIFY(host.hostLan(0, requested));
+        QVERIFY(guest.joinLan(QStringLiteral("127.0.0.1"), host.listeningPort(), roomCode));
+        bool guestMatched = false, hostMatched = false;
+        connect(&guest, &OnlineSession::matched, &guest,
+                [&](const OnlineConfig &, bool) { guestMatched = true; });
+        connect(&host, &OnlineSession::matched, &host,
+                [&](const OnlineConfig &, bool) { hostMatched = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(guestMatched, 3000);
+        // 报告间隔要在 begin() 之前设置：begin 会按它启动报告定时器。
+        guest.setTestSlackInterval(300);
+        guest.begin();
+        QTRY_VERIFY_WITH_TIMEOUT(hostMatched, 3000);
+        host.begin();
+        QCOMPARE(host.inputDelayFrames(), 2);
+
+        GameEngine hostEngine, guestEngine;
+        for (GameEngine *engine : {&hostEngine, &guestEngine}) {
+            engine->mode = GameMode::DuoOnline;
+            engine->allySettings.durability = 3;
+            engine->allySettings.respawnFrames = 5 * GameEngine::Fps;
+            engine->reset();
+        }
+        const Input hostLocal{true, false, true, false, false, false};
+        const Input guestLocal{false, true, false, false, true, false};
+        // 定时器按 60 帧节奏放行逻辑步，模拟真实对局的推进间隔。
+        QTimer pump;
+        pump.setTimerType(Qt::PreciseTimer);
+        QElapsedTimer stepClock;
+        double nextDue = 1000.0 / GameEngine::Fps;
+        qint64 hostSteps = 0, guestSteps = 0, guestWaits = 0, hostDelayMax = 2;
+        bool tickMismatch = false;
+        QObject::connect(&pump, &QTimer::timeout, [&] {
+            if (stepClock.elapsed() < nextDue)
+                return;
+            nextDue = stepClock.elapsed() + 1000.0 / GameEngine::Fps;
+            Input p, al;
+            quint64 t = 0;
+            if (host.tryStep(hostLocal, &p, &al, &t)) {
+                if (t != quint64(hostSteps))
+                    tickMismatch = true;
+                ++hostSteps;
+                hostEngine.step(p, al);
+                host.sendChecksum(t, hostEngine.stateChecksum());
+            }
+            if (guest.tryStep(guestLocal, &p, &al, &t)) {
+                if (t != quint64(guestSteps))
+                    tickMismatch = true;
+                ++guestSteps;
+                guestEngine.step(p, al);
+                guest.sendChecksum(t, guestEngine.stateChecksum());
+            } else {
+                ++guestWaits;
+            }
+            hostDelayMax = qMax<qint64>(hostDelayMax, host.inputDelayFrames());
+        });
+        stepClock.start();
+        pump.start(4);
+
+        // 健康回环：初始 2 帧应保持不升。
+        QTest::qWait(2000);
+        QCOMPARE(host.inputDelayFrames(), 2);
+
+        // 人为让 host→guest 的发送延迟 100 ms：对端报告余量后，发送端延迟升到 9 帧左右。
+        host.setTestSendDelay(100);
+        QTest::qWait(6000);
+        QVERIFY2(hostDelayMax >= 7,
+                 qPrintable(QStringLiteral("delay did not rise: max %1 now %2")
+                                .arg(hostDelayMax).arg(host.inputDelayFrames())));
+        QVERIFY(hostDelayMax <= 10);
+        QVERIFY(host.inputDelayFrames() >= 5);
+        QVERIFY(guestWaits > 0);
+
+        // 延迟恢复后回落到 2 帧（每次报告最多 1 帧，报告间隔已缩短）。
+        host.setTestSendDelay(0);
+        QTRY_VERIFY_WITH_TIMEOUT(host.inputDelayFrames() == 2, 6000);
+        QCOMPARE(host.inputDelayFrames(), 2);
+        pump.stop();
+
+        // 两端引擎帧号连续且状态校验一致。
+        QElapsedTimer guard;
+        guard.start();
+        while (hostEngine.frame != guestEngine.frame && guard.elapsed() < 3000) {
+            QTest::qWait(2);
+            Input p, al;
+            quint64 t = 0;
+            if (hostEngine.frame < guestEngine.frame) {
+                while (host.tryStep(hostLocal, &p, &al, &t))
+                    hostEngine.step(p, al);
+            } else {
+                while (guest.tryStep(guestLocal, &p, &al, &t))
+                    guestEngine.step(p, al);
+            }
+        }
+        QCOMPARE(tickMismatch, false);
+        QCOMPARE(hostEngine.frame, guestEngine.frame);
+        QCOMPARE(hostEngine.stateChecksum(), guestEngine.stateChecksum());
+        QVERIFY(!hostDesync);
+        QVERIFY(!guestDesync);
+        QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QStringLiteral("; "))));
+        host.abort();
+        guest.abort();
+    }
+
     void serverLockstep()
     {
         const QString javac = QStandardPaths::findExecutable(QStringLiteral("javac"));

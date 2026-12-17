@@ -13,8 +13,9 @@ public:
     float alpha = 1;  // 距下一步逻辑帧的进度 0-1，绘制位置按 prev+alpha 插值
     int highScore = 0, fps = 0;
     bool showFps = false;
-    // 联机对局时由 MainWindow 每秒刷新；-1 表示尚无往返时延样本。
+    // 联机对局时由 MainWindow 每帧刷新；-1 表示尚无往返时延样本。
     int onlineRtt = -1;
+    int onlineDelay = 0;
 
 protected:
     void paintEvent(QPaintEvent *) override;

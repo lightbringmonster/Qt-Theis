@@ -466,8 +466,8 @@ void GameWidget::drawHud(QPainter &p)
                   / GameEngine::Fps),"#a9e2ff",22);
         if (engine.mode == GameMode::DuoOnline && onlineRtt >= 0) {
             QFont rtt = fontFor("Microsoft YaHei",16,0.3);
-            Artwork::outlined(p,QStringLiteral("往返 %1ms").arg(onlineRtt),rtt,
-                              {619.0,338.0},QColor("#8fd6c9"),3.0,Qt::AlignLeft);
+            Artwork::outlined(p,QStringLiteral("往返 %1ms · 延迟 %2帧").arg(onlineRtt).arg(onlineDelay),
+                              rtt,{619.0,338.0},QColor("#8fd6c9"),3.0,Qt::AlignLeft);
         }
     }
     if (engine.mode != GameMode::Single && !engine.allyLine.isEmpty()

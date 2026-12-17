@@ -1018,6 +1018,7 @@ void MainWindow::tick()
             auto &e = game->engine;
             e.step(playerInput, allyInput);
             game->onlineRtt = online->rttMsec();
+            game->onlineDelay = online->inputDelayFrames();
             bomb = false;
             if (e.phase == 1 && e.phaseFrame == 0) audio.music("boss");
             for (const auto &sound : std::as_const(e.sounds)) audio.play(sound);

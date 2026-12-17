@@ -7,6 +7,7 @@
 #include <QMap>
 #include <QObject>
 #include <QPointer>
+#include <QSet>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTimer>
@@ -55,6 +56,8 @@ public:
 
     // 对局中最近 10 次往返时延的平均值（毫秒）；尚无样本时返回 -1。
     int rttMsec() const;
+    // 本端当前的输入延迟（帧）。发送方按对端报告的余量在 2–10 帧间自适应。
+    int inputDelayFrames() const { return config_.inputDelay; }
 
     // 构建标识“协议版本/提交短哈希/编译器-架构”，握手时两端必须一致。
     static QString buildIdentity();
@@ -68,6 +71,12 @@ public:
     // 只在测试中使用：缩短静默判定时限，或丢弃本端发送以模拟对端失联。
     void setTestSilentTimeout(int msec) { silentTimeoutMs_ = msec; }
     void setTestMute(bool muted) { muted_ = muted; }
+    // 只在测试中使用：把本端所有发送延迟指定毫秒，模拟单向网络耗时（不真的等待网络）。
+    void setTestSendDelay(int msec) { testSendDelayMs_ = msec; }
+    // 只在测试中使用：缩短余量报告间隔。
+    void setTestSlackInterval(int msec) { slackIntervalMs_ = msec; }
+    // 只在测试中使用：注入一条对端发来的余量报告，直接验证延迟调整规则。
+    void sendTestSlack(int frames);
 
 signals:
     void statusChanged(const QString &status);
@@ -133,6 +142,9 @@ private:
     void handleChecksum(const QJsonObject &object);
     void handlePing(const QJsonObject &object);
     void handlePong(const QJsonObject &object);
+    void handleSlack(const QJsonObject &object);
+    void onSlackReport();
+    void flushDelayedSends();
     // 局域网发现：宣告、探测与房间余量回收。
     void readDiscovery();
     void sendBeacon();
@@ -145,6 +157,11 @@ private:
     State state_ = State::Idle;
     // 静默判定时限：连续这么久没有对端消息视为断开。
     static constexpr qint64 PeerSilentTimeoutMs = 10000;
+    // 自适应延迟的边界与报告间隔。
+    static constexpr int MinInputDelay = 2;
+    static constexpr int MaxInputDelay = 10;
+    static constexpr qint64 SlackIntervalMs = 2000;
+    static constexpr qint64 NoSlackSample = 0x7FFFFFFFFFFFFFFFLL;
     bool isHost_ = false;
     OnlineConfig config_;
     QString roomCode_;
@@ -165,6 +182,18 @@ private:
     qint64 lastPeerMessageMs_ = 0;
     qint64 silentTimeoutMs_ = PeerSilentTimeoutMs;
     bool muted_ = false;
+    // 自适应输入延迟：延迟由发送方决定，按对端报告的到达余量在 2–10 帧间调整。
+    QTimer slackTimer_;
+    QSet<quint64> waitedTicks_;
+    QMap<quint64, qint64> arriveMs_;
+    quint64 warmupTicks_ = 0;
+    qint64 minSlackMs_ = NoSlackSample;
+    bool waitedAny_ = false;
+    qint64 slackIntervalMs_ = SlackIntervalMs;
+    qint64 testSendDelayMs_ = 0;
+    int pendingDelay_ = 0;
+    struct DelayedLine { QByteArray line; qint64 dueMs; };
+    QList<DelayedLine> delayedSends_;
     // 局域网发现：房主广播宣告并应答探测；加入方收集宣告并按余量清理。
     QUdpSocket discovery_;
     QTimer beaconTimer_;
