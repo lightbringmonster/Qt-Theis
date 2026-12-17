@@ -138,11 +138,15 @@ void OnlineSession::abort()
 {
     if (socket_ && (state_ == State::Running || state_ == State::Matched)
         && socket_->state() == QAbstractSocket::ConnectedState) {
-        sendBye();
-        socket_->flush();
+        // 先取走指针并撤掉本会话的接收器：对端可能已关闭，
+        // 写数据或 flush 时 Qt 会同步发出错误/断开，不能让它们重入改写会话状态。
         QTcpSocket *socket = socket_;
         socket_ = nullptr;
         socket->disconnect(this);
+        QJsonObject bye;
+        bye.insert("type", "bye");
+        socket->write(QJsonDocument(bye).toJson(QJsonDocument::Compact) + '\n');
+        socket->flush();
         connect(socket, &QTcpSocket::disconnected, socket, &QTcpSocket::deleteLater);
         socket->disconnectFromHost();
     }
@@ -869,15 +873,16 @@ void OnlineSession::failDesync(quint64 tick, quint64 localHash, quint64 remoteHa
     if (state_ != State::Running && state_ != State::Matched)
         return;
     writeDesyncLog(tick, QString::number(localHash, 16), QString::number(remoteHash, 16));
-    QJsonObject object;
-    object.insert("type", "desync");
-    object.insert("tick", int(tick));
-    sendJson(object);
     if (socket_ && socket_->state() == QAbstractSocket::ConnectedState) {
-        socket_->flush();
+        // 与 abort() 相同的顺序：先撤接收器再写消息，避免同步断开重入。
         QTcpSocket *socket = socket_;
         socket_ = nullptr;
         socket->disconnect(this);
+        QJsonObject object;
+        object.insert("type", "desync");
+        object.insert("tick", int(tick));
+        socket->write(QJsonDocument(object).toJson(QJsonDocument::Compact) + '\n');
+        socket->flush();
         connect(socket, &QTcpSocket::disconnected, socket, &QTcpSocket::deleteLater);
         socket->disconnectFromHost();
     }
@@ -938,21 +943,23 @@ void OnlineSession::onSlackReport()
 }
 
 // 余量决定发送延迟：目标 ≈ 这个方向的网络耗时 + 安全余量。
-// 余量为 0（发生过等待）直接跳到“延迟 + 3”；有余量时向目标每次最多移动 1 帧，均衡点约在 2 帧余量。
+// 余量为 0（发生过等待）直接跳到“延迟 + 3”；有余量时目标再留 2 帧均衡余量：
+// 上调每次最多 1 帧避免过度反应，下调按最小余量直接到位（最小余量保证了安全性）。
 void OnlineSession::handleSlack(const QJsonObject &object)
 {
     if (state_ != State::Running)
         return;
     const int frames = object.value("frames").toInt(0);
     const int delay = config_.inputDelay;
-    int target = frames > 0 ? delay - frames + 2 : delay - frames + 3;
-    if (frames > 0) {
-        if (target > delay)
-            target = delay + 1;
-        else if (target < delay)
-            target = delay - 1;
+    if (frames <= 0) {
+        pendingDelay_ = qBound(MinInputDelay, delay + 3, MaxInputDelay);
+        return;
     }
-    pendingDelay_ = qBound(MinInputDelay, target, MaxInputDelay);
+    const int target = qBound(MinInputDelay, delay - frames + 2, MaxInputDelay);
+    if (target > delay)
+        pendingDelay_ = qMin(delay + 1, target);
+    else
+        pendingDelay_ = target;
 }
 
 void OnlineSession::sendTestSlack(int frames)
