@@ -10,6 +10,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTimer>
+#include <QUdpSocket>
 
 // 房主传给玩家的开局参数。inputDelay 是两台电脑提前交换的帧数。
 struct OnlineConfig {
@@ -26,10 +27,23 @@ public:
     explicit OnlineSession(QObject *parent = nullptr);
     ~OnlineSession() override;
 
-    bool hostLan(quint16 port, const OnlineConfig &config);
+    // 局域网发现端口：房主在此监听探测并发出宣告，加入方在此收集宣告。
+    static constexpr quint16 DiscoveryPort = 19010;
+
+    // port 传 0 表示监听任意可用端口；roomName 随宣告广播给加入方。
+    // discoveryPort/beaconPort 仅测试中使用，默认都是 DiscoveryPort。
+    bool hostLan(quint16 port, const OnlineConfig &config, const QString &roomName = QString(),
+                 quint16 discoveryPort = DiscoveryPort, quint16 beaconPort = DiscoveryPort);
     bool joinLan(const QString &host, quint16 port, const QString &roomCode);
     bool hostServer(const QString &host, quint16 port, const OnlineConfig &config);
     bool joinServer(const QString &host, quint16 port, const QString &roomCode);
+
+    // 加入方：绑定发现端口收集房间宣告（含手输 IP 的探测回复）。
+    void startDiscovery(quint16 discoveryPort = DiscoveryPort);
+    void stopDiscovery();
+    // 只知道房主 IP（或列表尚未出现）时：发 probe，收到宣告后按其中的端口与房间号加入。
+    bool joinLanByProbe(const QString &host, quint16 discoveryPort = DiscoveryPort,
+                        int timeoutMs = 3000);
 
     void begin();
     void abort();
@@ -37,6 +51,7 @@ public:
     bool isActive() const { return state_ != State::Idle; }
     bool isHost() const { return isHost_; }
     quint16 listeningPort() const { return server_.serverPort(); }
+    QString roomCode() const { return roomCode_; }
 
     // 对局中最近 10 次往返时延的平均值（毫秒）；尚无样本时返回 -1。
     int rttMsec() const;
@@ -57,6 +72,10 @@ public:
 signals:
     void statusChanged(const QString &status);
     void roomCreated(const QString &roomCode);
+    // 房间宣告出现或超时（key 为“来源 IP:TCP 端口”，同一房间只会出现一行）。
+    void roomFound(const QString &key, const QString &address, quint16 port,
+                   const QString &name, const QString &code);
+    void roomExpired(const QString &key);
     void matched(const OnlineConfig &config, bool isHost);
     void desync(quint64 tick);
     void peerLeft();
@@ -73,6 +92,14 @@ private:
         QPointer<QTcpSocket> socket;
         QByteArray buffer;
         QTimer *timeout = nullptr;
+    };
+
+    // 收集到的局域网房间；key 为“来源 IP:TCP 端口”。
+    struct DiscoveredRoom {
+        QString name;
+        QString code;
+        quint16 port = 0;
+        qint64 lastSeenMs = 0;
     };
 
     void resetConnection();
@@ -106,6 +133,11 @@ private:
     void handleChecksum(const QJsonObject &object);
     void handlePing(const QJsonObject &object);
     void handlePong(const QJsonObject &object);
+    // 局域网发现：宣告、探测与房间余量回收。
+    void readDiscovery();
+    void sendBeacon();
+    void sendProbe();
+    void pruneRooms();
     static int encodeInput(const Input &input);
     static Input decodeInput(int bits);
 
@@ -133,4 +165,16 @@ private:
     qint64 lastPeerMessageMs_ = 0;
     qint64 silentTimeoutMs_ = PeerSilentTimeoutMs;
     bool muted_ = false;
+    // 局域网发现：房主广播宣告并应答探测；加入方收集宣告并按余量清理。
+    QUdpSocket discovery_;
+    QTimer beaconTimer_;
+    QTimer pruneTimer_;
+    QTimer probeTimer_;
+    QTimer probeTimeout_;
+    QMap<QString, DiscoveredRoom> rooms_;
+    QHostAddress probeTarget_;
+    quint16 probePort_ = DiscoveryPort;
+    quint16 beaconPort_ = DiscoveryPort;
+    QString roomName_;
+    bool probing_ = false;
 };

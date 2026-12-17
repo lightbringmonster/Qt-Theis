@@ -3,6 +3,7 @@
 #include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonParseError>
+#include <QNetworkInterface>
 #include <QRandomGenerator>
 
 #include <algorithm>
@@ -19,6 +20,11 @@ constexpr int HandshakeTimeoutMs = 5000;
 constexpr int HeartbeatIntervalMs = 1000;
 // 保留最近 10 次 ping 的往返时延。
 constexpr int RttSampleCount = 10;
+// 局域网发现：每 500 ms 一次宣告与探测，2 秒不见宣告的房间从列表移除。
+constexpr int BeaconIntervalMs = 500;
+constexpr qint64 RoomExpiryMs = 2000;
+constexpr int ProbeIntervalMs = 500;
+constexpr int ProbeTimeoutMs = 3000;
 
 #ifndef LUNAR_BUILD_COMMIT
 #define LUNAR_BUILD_COMMIT "unknown"
@@ -33,6 +39,18 @@ OnlineSession::OnlineSession(QObject *parent) : QObject(parent)
     clock_.start();
     connect(&server_, &QTcpServer::newConnection, this, &OnlineSession::onNewConnection);
     connect(&heartbeat_, &QTimer::timeout, this, &OnlineSession::onHeartbeat);
+    connect(&discovery_, &QUdpSocket::readyRead, this, &OnlineSession::readDiscovery);
+    connect(&beaconTimer_, &QTimer::timeout, this, &OnlineSession::sendBeacon);
+    connect(&pruneTimer_, &QTimer::timeout, this, &OnlineSession::pruneRooms);
+    connect(&probeTimer_, &QTimer::timeout, this, &OnlineSession::sendProbe);
+    connect(&probeTimeout_, &QTimer::timeout, this, [this] {
+        if (!probing_)
+            return;
+        probing_ = false;
+        probeTimer_.stop();
+        probeTimeout_.stop();
+        emit error(QStringLiteral("未发现房间，请确认房主已创建房间，并且防火墙已放行本程序"));
+    });
 }
 
 OnlineSession::~OnlineSession()
@@ -44,6 +62,7 @@ void OnlineSession::resetConnection()
 {
     state_ = State::Idle;
     heartbeat_.stop();
+    stopDiscovery();
     server_.close();
     while (server_.hasPendingConnections()) {
         if (auto *pending = server_.nextPendingConnection())
@@ -127,7 +146,9 @@ int OnlineSession::rttMsec() const
     return int(total / rttSamples_.size());
 }
 
-bool OnlineSession::hostLan(quint16 port, const OnlineConfig &config)
+// 局域网房主：TCP 端口任意可用，房间号和实际端口随 UDP 宣告广播出去。
+bool OnlineSession::hostLan(quint16 port, const OnlineConfig &config, const QString &roomName,
+                            quint16 discoveryPort, quint16 beaconPort)
 {
     resetConnection();
     role_ = Role::LanHost;
@@ -136,14 +157,25 @@ bool OnlineSession::hostLan(quint16 port, const OnlineConfig &config)
     config_.allyDurability = qBound(1, config_.allyDurability, 9);
     config_.allyRespawnSeconds = qBound(1, config_.allyRespawnSeconds, 10);
     config_.inputDelay = LanInputDelay;
+    roomName_ = roomName.trimmed().isEmpty() ? QStringLiteral("玩家1") : roomName.trimmed();
     roomCode_ = QString::number(QRandomGenerator::global()->bounded(100000, 1000000));
+    beaconPort_ = beaconPort;
     if (!server_.listen(QHostAddress::AnyIPv4, port)) {
         const QString reason = server_.errorString();
         resetConnection();
         emit error(QStringLiteral("无法监听局域网端口：") + reason);
         return false;
     }
+    // 绑定发现端口应答探测；失败不致命，只是房间不再自动可见。
+    if (!discovery_.bind(QHostAddress::AnyIPv4, discoveryPort,
+                         QUdpSocket::ShareAddress | QUdpSocket::ReuseAddressHint)) {
+        resetConnection();
+        emit error(QStringLiteral("无法监听局域网发现端口：") + discovery_.errorString());
+        return false;
+    }
     state_ = State::Listening;
+    beaconTimer_.start(BeaconIntervalMs);
+    sendBeacon();
     emit roomCreated(roomCode_);
     setStatus(QStringLiteral("房间号 %1，等待玩家2加入…").arg(roomCode_));
     return true;
@@ -305,6 +337,8 @@ void OnlineSession::acceptHandshake(QTcpSocket *peer)
     }
     if (promotedTimer)
         promotedTimer->stop();
+    // 房间已被占用：停止宣告并关闭发现端口，后来的探测不再有回应。
+    stopDiscovery();
     socket_ = peer;
     attachSocket(peer, false);
     readBuffer_ = buffered;
@@ -590,6 +624,8 @@ void OnlineSession::handleStart(const QJsonObject &object)
     config_.allyRespawnSeconds = respawn;
     config_.inputDelay = delay;
     state_ = State::Matched;
+    // 已经加入房间：不再收集宣告。
+    stopDiscovery();
     setStatus(QStringLiteral("已配对，正在进入对局…"));
     emit matched(config_, false);
 }
@@ -755,6 +791,175 @@ void OnlineSession::handlePong(const QJsonObject &object)
     rttSamples_.append(rtt);
     while (rttSamples_.size() > RttSampleCount)
         rttSamples_.removeFirst();
+}
+
+void OnlineSession::startDiscovery(quint16 discoveryPort)
+{
+    stopDiscovery();
+    if (!discovery_.bind(QHostAddress::AnyIPv4, discoveryPort,
+                         QUdpSocket::ShareAddress | QUdpSocket::ReuseAddressHint))
+        return;
+    pruneTimer_.start(BeaconIntervalMs);
+}
+
+void OnlineSession::stopDiscovery()
+{
+    discovery_.close();
+    beaconTimer_.stop();
+    pruneTimer_.stop();
+    probeTimer_.stop();
+    probeTimeout_.stop();
+    probing_ = false;
+    rooms_.clear();
+}
+
+// 房主每 500 ms 一次宣告：发往每个网段的广播地址，外加本机回环（同机两窗口也能互相发现）。
+void OnlineSession::sendBeacon()
+{
+    if (!server_.isListening())
+        return;
+    QJsonObject object;
+    object.insert("type", "beacon");
+    object.insert("version", ProtocolVersion);
+    object.insert("build", build());
+    object.insert("name", roomName_);
+    object.insert("port", int(server_.serverPort()));
+    object.insert("code", roomCode_);
+    const QByteArray datagram = QJsonDocument(object).toJson(QJsonDocument::Compact);
+    for (const auto &interface : QNetworkInterface::allInterfaces()) {
+        const auto flags = interface.flags();
+        if (!(flags & QNetworkInterface::IsUp) || !(flags & QNetworkInterface::IsRunning)
+            || (flags & QNetworkInterface::IsLoopBack))
+            continue;
+        for (const auto &entry : interface.addressEntries()) {
+            if (entry.ip().protocol() != QAbstractSocket::IPv4Protocol)
+                continue;
+            const QHostAddress broadcast = entry.broadcast();
+            if (broadcast.isNull())
+                continue;
+            discovery_.writeDatagram(datagram, broadcast, beaconPort_);
+        }
+    }
+    discovery_.writeDatagram(datagram, QHostAddress::LocalHost, beaconPort_);
+}
+
+// 手输 IP 的加入：向房主的发现端口发 probe，收到宣告后按其中的端口与房间号加入。
+bool OnlineSession::joinLanByProbe(const QString &host, quint16 discoveryPort, int timeoutMs)
+{
+    const QHostAddress target(host.trimmed());
+    if (target.isNull()) {
+        emit error(QStringLiteral("请填写正确的房主 IP"));
+        return false;
+    }
+    if (discovery_.state() != QAbstractSocket::BoundState)
+        startDiscovery(discoveryPort);
+    if (discovery_.state() != QAbstractSocket::BoundState) {
+        emit error(QStringLiteral("无法监听局域网发现端口：") + discovery_.errorString());
+        return false;
+    }
+    probing_ = true;
+    probeTarget_ = target;
+    probePort_ = discoveryPort;
+    setStatus(QStringLiteral("正在探测房主…"));
+    sendProbe();
+    probeTimer_.start(ProbeIntervalMs);
+    probeTimeout_.start(timeoutMs > 0 ? timeoutMs : ProbeTimeoutMs);
+    return true;
+}
+
+void OnlineSession::sendProbe()
+{
+    if (!probing_)
+        return;
+    QJsonObject object;
+    object.insert("type", "probe");
+    discovery_.writeDatagram(QJsonDocument(object).toJson(QJsonDocument::Compact),
+                             probeTarget_, probePort_);
+}
+
+// 收到的宣告按“来源 IP + 端口”去重；探测回复与广播宣告格式相同。
+void OnlineSession::readDiscovery()
+{
+    while (discovery_.state() == QAbstractSocket::BoundState
+           && discovery_.hasPendingDatagrams()) {
+        QByteArray datagram;
+        datagram.resize(int(discovery_.pendingDatagramSize()));
+        QHostAddress sender;
+        quint16 senderPort = 0;
+        if (discovery_.readDatagram(datagram.data(), datagram.size(), &sender, &senderPort) < 0)
+            return;
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(datagram, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !document.isObject())
+            continue;
+        const QJsonObject object = document.object();
+        const QString type = object.value("type").toString();
+        // 房主在监听期间只应答探测；宣告与对局数据一律忽略。
+        if (isHost_) {
+            if (type == QStringLiteral("probe") && state_ == State::Listening) {
+                QJsonObject reply;
+                reply.insert("type", "beacon");
+                reply.insert("version", ProtocolVersion);
+                reply.insert("build", build());
+                reply.insert("name", roomName_);
+                reply.insert("port", int(server_.serverPort()));
+                reply.insert("code", roomCode_);
+                discovery_.writeDatagram(QJsonDocument(reply).toJson(QJsonDocument::Compact),
+                                         sender, senderPort);
+            }
+            continue;
+        }
+        if (type != QStringLiteral("beacon")
+            || object.value("version").toInt(-1) != ProtocolVersion)
+            continue;
+        bool portOk = false;
+        const int port = object.value("port").toInt(-1);
+        const QString name = object.value("name").toString();
+        const QString code = object.value("code").toString();
+        if (port <= 0 || port > 65535 || name.isEmpty() || code.isEmpty())
+            continue;
+        DiscoveredRoom room;
+        room.name = name;
+        room.code = code;
+        room.port = quint16(port);
+        room.lastSeenMs = clock_.elapsed();
+        const QString key = sender.toString() + ':' + QString::number(port);
+        // 同一房间会经多个网卡地址重复宣告（各网段广播 + 回环），按房间号合并为一行。
+        QString mergedKey = key;
+        for (auto it = rooms_.cbegin(); it != rooms_.cend(); ++it) {
+            if (it->code == code) {
+                mergedKey = it.key();
+                break;
+            }
+        }
+        if (mergedKey != key) {
+            rooms_[mergedKey].lastSeenMs = room.lastSeenMs;
+        } else {
+            const bool isNew = !rooms_.contains(key);
+            rooms_.insert(key, room);
+            if (isNew)
+                emit roomFound(key, sender.toString(), room.port, room.name, room.code);
+        }
+        if (probing_ && sender == probeTarget_) {
+            probing_ = false;
+            probeTimer_.stop();
+            probeTimeout_.stop();
+            joinLan(sender.toString(), room.port, room.code);
+        }
+    }
+}
+
+void OnlineSession::pruneRooms()
+{
+    const qint64 now = clock_.elapsed();
+    for (auto it = rooms_.begin(); it != rooms_.end();) {
+        if (now - it->lastSeenMs > RoomExpiryMs) {
+            emit roomExpired(it.key());
+            it = rooms_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 int OnlineSession::encodeInput(const Input &input)

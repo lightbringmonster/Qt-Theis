@@ -68,6 +68,7 @@ private:
     bool onlineActive = false;
     QWidget *networkPage = nullptr;
     QLabel *networkStatus = nullptr;
+    QTableWidget *networkRooms = nullptr;
     QWidget *leaderboardPage = nullptr;
     QWidget *leaderboardLoginPane = nullptr;
     QLineEdit *leaderboardUserEdit = nullptr;

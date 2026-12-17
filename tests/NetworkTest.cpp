@@ -320,6 +320,85 @@ private slots:
         guest.abort();
     }
 
+    void lanDiscovery()
+    {
+        // 测试使用独立的发现/宣告端口，避免与真实端口或其他会话冲突。
+        OnlineSession host, guest;
+        OnlineConfig requested;
+        QString roomCode;
+        QStringList errors;
+        bool guestMatched = false, hostMatched = false;
+        connect(&host, &OnlineSession::roomCreated, &host,
+                [&](const QString &code) { roomCode = code; });
+        connect(&guest, &OnlineSession::matched, &guest,
+                [&](const OnlineConfig &, bool) { guestMatched = true; });
+        connect(&host, &OnlineSession::matched, &host,
+                [&](const OnlineConfig &, bool) { hostMatched = true; });
+        connect(&guest, &OnlineSession::error, &guest,
+                [&](const QString &message) { errors << "guest: " + message; });
+        connect(&host, &OnlineSession::error, &host,
+                [&](const QString &message) { errors << "host: " + message; });
+
+        QVERIFY(host.hostLan(0, requested, QStringLiteral("房主A"), 19011, 19012));
+        const quint16 tcpPort = host.listeningPort();
+        QVERIFY(tcpPort != 0);
+
+        // 加入方在发现端口上收到宣告：昵称、房间号与 TCP 端口都来自宣告。
+        bool found = false;
+        QString foundName, foundCode;
+        quint16 foundPort = 0;
+        connect(&guest, &OnlineSession::roomFound, &guest,
+                [&](const QString &, const QString &, quint16 port, const QString &name,
+                    const QString &code) {
+            found = true;
+            foundName = name;
+            foundCode = code;
+            foundPort = port;
+        });
+        guest.startDiscovery(19012);
+        QTRY_VERIFY_WITH_TIMEOUT(found, 3000);
+        QCOMPARE(foundName, QStringLiteral("房主A"));
+        QCOMPARE(foundCode, roomCode);
+        QCOMPARE(foundPort, tcpPort);
+        QVERIFY(!guest.isActive());
+
+        // 手输 IP 加入：探测得到宣告后按其中的端口与房间号连接。
+        QVERIFY(guest.joinLanByProbe(QStringLiteral("127.0.0.1"), 19011, 3000));
+        QTRY_VERIFY_WITH_TIMEOUT(guestMatched, 3000);
+        QCOMPARE(guest.roomCode(), roomCode);
+        QVERIFY2(errors.isEmpty(), qPrintable(errors.join(QStringLiteral("; "))));
+        guest.begin();
+        QTRY_VERIFY_WITH_TIMEOUT(hostMatched, 3000);
+        host.begin();
+
+        // 房间结束后不再宣告。
+        host.abort();
+        guest.abort();
+        OnlineSession watcher;
+        bool seen = false;
+        connect(&watcher, &OnlineSession::roomFound, &watcher,
+                [&](const QString &, const QString &, quint16, const QString &, const QString &) {
+            seen = true;
+        });
+        watcher.startDiscovery(19012);
+        QTest::qWait(2500);
+        QVERIFY(!seen);
+        watcher.stopDiscovery();
+    }
+
+    void lanProbeTimeout()
+    {
+        // 没有房主回应时 3 秒内给出明确提示，不会一直停在“正在连接”。
+        OnlineSession guest;
+        QStringList errors;
+        connect(&guest, &OnlineSession::error, &guest,
+                [&](const QString &message) { errors << message; });
+        QVERIFY(guest.joinLanByProbe(QStringLiteral("127.0.0.1"), 19099, 1500));
+        QTRY_VERIFY_WITH_TIMEOUT(!errors.isEmpty(), 3000);
+        QVERIFY(errors.first().contains(QStringLiteral("未发现房间")));
+        QVERIFY(!guest.isActive());
+    }
+
     void serverLockstep()
     {
         const QString javac = QStandardPaths::findExecutable(QStringLiteral("javac"));

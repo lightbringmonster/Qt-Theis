@@ -406,6 +406,10 @@ void MainWindow::switchTo(Page next)
     setFocus();
     if (page == Network) {
         setNetworkStatus(QStringLiteral("选择局域网或服务器，创建房间或输入房间号加入。"), false);
+        // 打开联机页时重新收集房间宣告，列表从空开始。
+        if (networkRooms)
+            networkRooms->setRowCount(0);
+        online->startDiscovery();
     } else if (page == Leaderboard) {
         refreshLeaderboardAccount();
         if (leaderboardUploadPending && leaderboard->isLoggedIn())
@@ -489,25 +493,47 @@ void MainWindow::buildNetworkPage()
     lanInfo->setObjectName(QStringLiteral("mutedLabel"));
     lanInfo->setWordWrap(true);
     lanInfo->setText(ips.isEmpty()
-        ? QStringLiteral("本机局域网 IP 未找到，请用 ipconfig 查看。端口固定 %1/TCP。").arg(int(OnlinePort))
-        : QStringLiteral("本机局域网 IP：%1\n端口固定 %2/TCP；两台电脑需在同一局域网，Windows 防火墙需允许本程序。")
-              .arg(ips.join(QStringLiteral(", "))).arg(int(OnlinePort)));
+        ? QStringLiteral("本机局域网 IP 未找到，请用 ipconfig 查看。房间会自动广播，防火墙需放行本程序。")
+        : QStringLiteral("本机局域网 IP：%1\n同一局域网的玩家会自动看到本机创建的房间；Windows 防火墙需允许本程序。")
+              .arg(ips.join(QStringLiteral(", "))));
     lanLayout->addWidget(lanInfo);
+    auto *lanForm = new QFormLayout;
+    auto *lanNameEdit = new QLineEdit(lan);
+    lanNameEdit->setObjectName(QStringLiteral("networkLanName"));
+    lanNameEdit->setPlaceholderText(QStringLiteral("玩家1"));
+    lanNameEdit->setMaxLength(12);
+    lanNameEdit->setText(prefs.value(QStringLiteral("playerName"), QStringLiteral("玩家1")).toString());
+    lanForm->addRow(QStringLiteral("昵称"), lanNameEdit);
+    lanLayout->addLayout(lanForm);
     auto *lanCreate = new QPushButton(QStringLiteral("创建局域网房间"), lan);
     lanCreate->setObjectName(QStringLiteral("networkLanCreate"));
     lanLayout->addWidget(lanCreate);
+    auto *lanRooms = networkRooms = new QTableWidget(lan);
+    lanRooms->setObjectName(QStringLiteral("networkRooms"));
+    lanRooms->setColumnCount(2);
+    lanRooms->setHorizontalHeaderLabels({QStringLiteral("昵称"), QStringLiteral("主机")});
+    lanRooms->verticalHeader()->hide();
+    lanRooms->setShowGrid(false);
+    lanRooms->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    lanRooms->setSelectionBehavior(QAbstractItemView::SelectRows);
+    lanRooms->setSelectionMode(QAbstractItemView::SingleSelection);
+    lanRooms->setFocusPolicy(Qt::NoFocus);
+    lanRooms->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    lanRooms->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    lanRooms->setMinimumHeight(120);
+    lanLayout->addWidget(lanRooms);
+    auto *lanHint = new QLabel(
+        QStringLiteral("点击房间即可加入；也可以在下方填房主 IP 手动加入。"), lan);
+    lanHint->setObjectName(QStringLiteral("mutedLabel"));
+    lanHint->setWordWrap(true);
+    lanLayout->addWidget(lanHint);
     auto *lanJoinForm = new QFormLayout;
     auto *lanHostEdit = new QLineEdit(lan);
     lanHostEdit->setObjectName(QStringLiteral("networkLanHost"));
     lanHostEdit->setPlaceholderText(QStringLiteral("房主的局域网 IP"));
-    auto *lanCodeEdit = new QLineEdit(lan);
-    lanCodeEdit->setObjectName(QStringLiteral("networkLanCode"));
-    lanCodeEdit->setPlaceholderText(QStringLiteral("6 位房间号"));
-    lanCodeEdit->setMaxLength(6);
     lanJoinForm->addRow(QStringLiteral("房主 IP"), lanHostEdit);
-    lanJoinForm->addRow(QStringLiteral("房间号"), lanCodeEdit);
     lanLayout->addLayout(lanJoinForm);
-    auto *lanJoin = new QPushButton(QStringLiteral("加入局域网房间"), lan);
+    auto *lanJoin = new QPushButton(QStringLiteral("手动加入"), lan);
     lanJoin->setObjectName(QStringLiteral("networkLanJoin"));
     lanLayout->addWidget(lanJoin);
     lanLayout->addStretch();
@@ -562,19 +588,36 @@ void MainWindow::buildNetworkPage()
         config.allyRespawnSeconds = allyRespawnSeconds;
         return config;
     };
-    connect(lanCreate, &QPushButton::clicked, this, [this, currentOnlineConfig] {
-        setNetworkStatus(QStringLiteral("正在创建局域网房间…"), false);
-        online->hostLan(OnlinePort, currentOnlineConfig());
+    // 点击房间行直接加入该房间的 TCP 端口，房间号取自宣告。
+    connect(lanRooms, &QTableWidget::cellClicked, this, [this, lanRooms](int row, int) {
+        const auto *hostItem = lanRooms->item(row, 1);
+        if (!hostItem)
+            return;
+        const QString key = hostItem->data(Qt::UserRole).toString();
+        if (key.isEmpty())
+            return;
+        const int sep = key.lastIndexOf(':');
+        if (sep < 0)
+            return;
+        setNetworkStatus(QStringLiteral("正在加入局域网房间…"), false);
+        online->joinLan(key.left(sep), quint16(key.mid(sep + 1).toInt()),
+                        lanRooms->item(row, 1)->data(Qt::UserRole + 1).toString());
     });
-    connect(lanJoin, &QPushButton::clicked, this, [this, lanHostEdit, lanCodeEdit] {
+    connect(lanCreate, &QPushButton::clicked, this, [this, lanNameEdit, currentOnlineConfig] {
+        const QString name = lanNameEdit->text().trimmed();
+        prefs.setValue(QStringLiteral("playerName"), name);
+        prefs.sync();
+        setNetworkStatus(QStringLiteral("正在创建局域网房间…"), false);
+        online->hostLan(0, currentOnlineConfig(), name);
+    });
+    connect(lanJoin, &QPushButton::clicked, this, [this, lanHostEdit] {
         const QString host = lanHostEdit->text().trimmed();
-        const QString code = lanCodeEdit->text().trimmed();
-        if (host.isEmpty() || code.isEmpty()) {
-            setNetworkStatus(QStringLiteral("请填写房主 IP 和房间号"), true);
+        if (host.isEmpty()) {
+            setNetworkStatus(QStringLiteral("请填写房主 IP"), true);
             return;
         }
         setNetworkStatus(QStringLiteral("正在加入局域网房间…"), false);
-        online->joinLan(host, OnlinePort, code);
+        online->joinLanByProbe(host);
     });
     connect(serverCreate, &QPushButton::clicked, this,
             [this, serverAddrEdit, currentOnlineConfig] {
@@ -607,6 +650,35 @@ void MainWindow::buildNetworkPage()
     connect(online, &OnlineSession::matched, this, [this](const OnlineConfig &config, bool) {
         if (page == Network)
             startOnlineGame(config);
+    });
+    // 房间宣告到达/超时时维护房间列表；离开联机页再回来时重新收集。
+    connect(online, &OnlineSession::roomFound, this, [this, lanRooms](
+                const QString &key, const QString &address, quint16, const QString &name,
+                const QString &code) {
+        if (page != Network)
+            return;
+        int row = -1;
+        for (int i = 0; i < lanRooms->rowCount() && row < 0; ++i)
+            if (lanRooms->item(i, 1) && lanRooms->item(i, 1)->data(Qt::UserRole).toString() == key)
+                row = i;
+        if (row < 0) {
+            row = lanRooms->rowCount();
+            lanRooms->insertRow(row);
+            lanRooms->setItem(row, 0, new QTableWidgetItem);
+            auto *hostItem = new QTableWidgetItem(address);
+            hostItem->setData(Qt::UserRole, key);
+            lanRooms->setItem(row, 1, hostItem);
+        }
+        lanRooms->item(row, 0)->setText(name);
+        lanRooms->item(row, 1)->setData(Qt::UserRole + 1, code);
+    });
+    connect(online, &OnlineSession::roomExpired, this, [this, lanRooms](const QString &key) {
+        for (int i = 0; i < lanRooms->rowCount(); ++i)
+            if (lanRooms->item(i, 1)
+                && lanRooms->item(i, 1)->data(Qt::UserRole).toString() == key) {
+                lanRooms->removeRow(i);
+                return;
+            }
     });
     networkPage->setVisible(false);
 }

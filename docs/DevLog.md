@@ -20,6 +20,15 @@
 - **中继回收**：`LunarRelay.startRelay()` 在配对后把读写超时改为 60 秒，超时或静默断开即关闭双方连接；每次连接关闭打印 `active=N`。本机验证：CREATE/JOIN/PAIRED 后双方直接断开，中继输出 `connection closed, active=1`、`connection closed, active=0`，CLIENTS 计数归零。
 - 测试：`NetworkTest` 新增 `heartbeatRtt`（对局中两端一秒内得到往返时延样本）、`silentDisconnect`（用测试钩子缩短静默时限并静默本端发送，两端都得到"对方连接中断"）、`byeOnAbort`（abort 先发 bye，对端 2 秒内收到退出提示）。测试钩子：`setTestSilentTimeout` / `setTestMute`。全套 NetworkTest、UiTest 通过。
 
+### T1 局域网自动发现
+
+- **动态端口**：`hostLan()` 的 TCP 端口传 0 即监听任意可用端口；房间号、实际端口随宣告发出。
+- **宣告**：发现端口 19010/UDP，房主以 ShareAddress+ReuseAddressHint 绑定后每 500 ms 广播一次 `{"type":"beacon","version":2,"build":"…","name":"昵称","port":<TCP端口>,"code":"房间号"}`；目标覆盖 `QNetworkInterface::allInterfaces()` 中每个 IPv4 项的广播地址，并额外发一份到 127.0.0.1，同一台机器开两个窗口也能互相发现。同一房间经多个地址重复宣告时按房间号合并为一行。
+- **探测**：房主在 19010/UDP 监听 `{"type":"probe"}`，收到后向来源地址单播回复一条宣告；手输 IP 加入靠这个探测，不需要知道 TCP 端口。
+- **加入方**：绑定 19010/UDP 收集宣告，按"来源 IP + 端口"去重，2 秒没有再收到宣告的房间移除（`roomFound`/`roomExpired` 信号维护列表）。"手动加入"只填 IP，走 `joinLanByProbe()`：每 500 ms 发一次探测，收到宣告后按其中的端口与房间号加入；3 秒无回应提示"未发现房间，请确认房主已创建房间，并且防火墙已放行本程序"。
+- **界面**：局域网页改为房间列表（昵称、主机 IP，点击即加入）+ 昵称输入框（存 settings.ini 的 `playerName`，默认"玩家1"）+ 手动加入一栏；进入联机页开始收集，离开即停止。房间列表复用排行榜表格的主题样式。
+- 测试（用独立的发现/宣告端口避免冲突）：`NetworkTest` 新增 `lanDiscovery`（收到宣告、探测加入、房间结束后不再宣告）、`lanProbeTimeout`（无回应 3 秒内提示）。更新 `docs/QuickStart.txt` 联机说明。全套 NetworkTest、UiTest 通过。
+
 ## 2026-12-16 · 双人 AI 友机与千问 LLM 增强
 
 ### 目标

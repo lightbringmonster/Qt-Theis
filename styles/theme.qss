@@ -66,7 +66,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
 }
 #networkTabs QTabBar::tab:selected { color: #ffdc9c; background: rgba(65, 45, 80, 235); }
 #networkTabs QTabBar::tab:hover { color: #fff6e8; }
-#leaderboardPage QTableWidget {
+#leaderboardPage QTableWidget, #networkPage QTableWidget {
     background: rgba(7, 13, 38, 66);
     alternate-background-color: rgba(52, 60, 98, 95);
     gridline-color: transparent;
