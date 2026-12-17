@@ -105,6 +105,119 @@ private slots:
         guest.abort();
     }
 
+    void handshakeWrongCode()
+    {
+        OnlineSession host;
+        OnlineConfig requested;
+        QString roomCode;
+        bool hostMatched = false;
+        QStringList hostErrors;
+        connect(&host, &OnlineSession::roomCreated, &host,
+                [&](const QString &code) { roomCode = code; });
+        connect(&host, &OnlineSession::matched, &host,
+                [&](const OnlineConfig &, bool) { hostMatched = true; });
+        connect(&host, &OnlineSession::error, &host,
+                [&](const QString &message) { hostErrors << message; });
+        QVERIFY(host.hostLan(0, requested));
+        const quint16 port = host.listeningPort();
+
+        // 错误房间号的连接被拒绝并收到提示，房主保持监听。
+        OnlineSession guest;
+        bool matched = false;
+        QStringList guestErrors;
+        connect(&guest, &OnlineSession::matched, &guest,
+                [&](const OnlineConfig &, bool) { matched = true; });
+        connect(&guest, &OnlineSession::error, &guest,
+                [&](const QString &message) { guestErrors << message; });
+        QVERIFY(guest.joinLan(QStringLiteral("127.0.0.1"), port, QStringLiteral("000000")));
+        QTRY_VERIFY_WITH_TIMEOUT(!guestErrors.isEmpty(), 3000);
+        QVERIFY(!matched);
+        QVERIFY(guestErrors.first().contains(QStringLiteral("房间号")));
+        QVERIFY(hostErrors.isEmpty());
+        QVERIFY(host.isActive());
+
+        // 被拒绝后用正确房间号仍能加入同一房间。
+        QVERIFY(guest.joinLan(QStringLiteral("127.0.0.1"), port, roomCode));
+        QTRY_VERIFY_WITH_TIMEOUT(matched, 3000);
+        QVERIFY(!hostMatched);
+        QVERIFY(hostErrors.isEmpty());
+        guest.abort();
+        host.abort();
+    }
+
+    void handshakeSilentTimeout()
+    {
+        OnlineSession host;
+        OnlineConfig requested;
+        QString roomCode;
+        connect(&host, &OnlineSession::roomCreated, &host,
+                [&](const QString &code) { roomCode = code; });
+        QVERIFY(host.hostLan(0, requested));
+        const quint16 port = host.listeningPort();
+
+        // 不发送 hello 的连接在 5 秒后被断开，房间仍然可用。
+        QTcpSocket silent;
+        silent.connectToHost(QHostAddress::LocalHost, port);
+        QTRY_VERIFY_WITH_TIMEOUT(silent.state() == QAbstractSocket::ConnectedState, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(silent.state() == QAbstractSocket::UnconnectedState, 9000);
+
+        OnlineSession guest;
+        bool matched = false;
+        connect(&guest, &OnlineSession::matched, &guest,
+                [&](const OnlineConfig &, bool) { matched = true; });
+        QVERIFY(guest.joinLan(QStringLiteral("127.0.0.1"), port, roomCode));
+        QTRY_VERIFY_WITH_TIMEOUT(matched, 3000);
+        guest.abort();
+        host.abort();
+    }
+
+    void handshakeBuildMismatch()
+    {
+        QVERIFY2(OnlineSession::buildIdentity().startsWith(QStringLiteral("2/")),
+                 qPrintable(QStringLiteral("unexpected build identity: %1")
+                                .arg(OnlineSession::buildIdentity())));
+        OnlineSession host;
+        OnlineConfig requested;
+        QString roomCode;
+        QStringList hostErrors;
+        bool hostMatched = false;
+        connect(&host, &OnlineSession::roomCreated, &host,
+                [&](const QString &code) { roomCode = code; });
+        connect(&host, &OnlineSession::matched, &host,
+                [&](const OnlineConfig &, bool) { hostMatched = true; });
+        connect(&host, &OnlineSession::error, &host,
+                [&](const QString &message) { hostErrors << message; });
+        QVERIFY(host.hostLan(0, requested));
+        const quint16 port = host.listeningPort();
+
+        // 改写本端构建标识后，配对被拒绝，房主保持监听。
+        OnlineSession guest;
+        bool matched = false;
+        QStringList guestErrors;
+        connect(&guest, &OnlineSession::matched, &guest,
+                [&](const OnlineConfig &, bool) { matched = true; });
+        connect(&guest, &OnlineSession::error, &guest,
+                [&](const QString &message) { guestErrors << message; });
+        guest.setTestBuild(QStringLiteral("9/0000000/test-badarch"));
+        QVERIFY(guest.joinLan(QStringLiteral("127.0.0.1"), port, roomCode));
+        QTRY_VERIFY_WITH_TIMEOUT(!guestErrors.isEmpty(), 3000);
+        QVERIFY(!matched);
+        QVERIFY(guestErrors.first().contains(QStringLiteral("版本不一致")));
+        QVERIFY(hostErrors.isEmpty());
+
+        OnlineSession normalGuest;
+        bool normalMatched = false;
+        connect(&normalGuest, &OnlineSession::matched, &normalGuest,
+                [&](const OnlineConfig &, bool) { normalMatched = true; });
+        QVERIFY(normalGuest.joinLan(QStringLiteral("127.0.0.1"), port, roomCode));
+        QTRY_VERIFY_WITH_TIMEOUT(normalMatched, 3000);
+        QVERIFY(!hostMatched);
+        QVERIFY(hostErrors.isEmpty());
+        normalGuest.abort();
+        guest.abort();
+        host.abort();
+    }
+
     void serverLockstep()
     {
         const QString javac = QStandardPaths::findExecutable(QStringLiteral("javac"));

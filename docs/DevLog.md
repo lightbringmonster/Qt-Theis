@@ -1,5 +1,17 @@
 # 开发日志
 
+## 2026-12-17 · V2.0 联机体验与健壮性（任务书 docs/V2.0-Tasks.md）
+
+起点：合并 120 帧渲染后的 V1 联机（局域网 19000/TCP + 服务器中继，固定 4/6 帧输入延迟，协议版本 1）。
+以下按任务书顺序逐项实施，每项单独提交；T6（输入改走 UDP）待 T4 实测数据后再决定。
+
+### T2 握手加固
+
+- **占用房间前先校验**：`onNewConnection()` 不再收到第一个连接就关闭监听。新连接进入等待握手列表（最多 4 个，5 秒超时）；只有收到 `hello` 且房间号、协议版本、构建标识全部一致才转正并关闭监听。房间号不一致回复 `{"type":"error","message":"房间号不一致"}` 后优雅断开该连接，监听保持；超时未握手或首条消息非 `hello` 直接断开，监听保持。拒绝时先写完再 `disconnectFromHost()`，避免对端只看到"连接已断开"。
+- **构建标识**：格式 `协议版本/提交短哈希/编译器-架构`（如 `2/d35f9b1/msvc-x64`）。CMake 配置阶段读取 `git rev-parse --short HEAD` 并按编译器选择 `msvc`/`mingw`，经 `target_compile_definitions` 写入 `LUNAR_BUILD_COMMIT`/`LUNAR_BUILD_CCARCH`。`hello` 与 `start` 均携带 `build` 字段，两端各自比对，不一致提示"双方游戏版本不一致，请更新到同一版本"并拒绝配对；协议版本不匹配提示"双方版本不一致"。服务器模式沿用同一套校验。
+- **协议版本** 1 → 2。旧版客户端连接会得到版本不一致提示，不再配对。
+- 测试：`NetworkTest` 新增 `handshakeWrongCode`（错误房间号被拒、提示正确、同一房间仍可加入）、`handshakeSilentTimeout`（不发 hello 的连接 5 秒被断、房间仍可用）、`handshakeBuildMismatch`（改写本端构建标识后配对被拒、正常玩家仍可加入）。全套 NetworkTest、UiTest 通过。
+
 ## 2026-12-16 · 双人 AI 友机与千问 LLM 增强
 
 ### 目标

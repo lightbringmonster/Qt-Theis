@@ -5,11 +5,23 @@
 #include <QJsonParseError>
 #include <QRandomGenerator>
 
+#include <algorithm>
+
 namespace {
-constexpr int ProtocolVersion = 1;
+constexpr int ProtocolVersion = 2;
 constexpr int LanInputDelay = 4;
 constexpr int ServerInputDelay = 6;
 constexpr int MaxLineBytes = 64 * 1024;
+// 房主最多同时保留 4 个等待握手的连接，超时或校验失败只断开自己。
+constexpr int MaxHandshakes = 4;
+constexpr int HandshakeTimeoutMs = 5000;
+
+#ifndef LUNAR_BUILD_COMMIT
+#define LUNAR_BUILD_COMMIT "unknown"
+#endif
+#ifndef LUNAR_BUILD_CCARCH
+#define LUNAR_BUILD_CCARCH "unknown"
+#endif
 }
 
 OnlineSession::OnlineSession(QObject *parent) : QObject(parent)
@@ -30,6 +42,15 @@ void OnlineSession::resetConnection()
         if (auto *pending = server_.nextPendingConnection())
             pending->deleteLater();
     }
+    for (const PendingPeer &peer : std::as_const(handshakes_)) {
+        if (peer.timeout)
+            peer.timeout->stop();
+        if (peer.socket) {
+            peer.socket->abort();
+            peer.socket->deleteLater();
+        }
+    }
+    handshakes_.clear();
     if (socket_) {
         QTcpSocket *socket = socket_;
         socket_ = nullptr;
@@ -56,6 +77,19 @@ void OnlineSession::fail(const QString &message)
 void OnlineSession::setStatus(const QString &text)
 {
     emit statusChanged(text);
+}
+
+// 构建标识在 CMake 配置阶段写入，同一份源码用不同编译器会得到不同结果。
+QString OnlineSession::buildIdentity()
+{
+    return QStringLiteral("%1/%2/%3")
+        .arg(ProtocolVersion)
+        .arg(QString::fromLatin1(LUNAR_BUILD_COMMIT), QString::fromLatin1(LUNAR_BUILD_CCARCH));
+}
+
+QString OnlineSession::build() const
+{
+    return buildOverride_.isEmpty() ? buildIdentity() : buildOverride_;
 }
 
 void OnlineSession::abort()
@@ -153,6 +187,8 @@ void OnlineSession::attachSocket(QTcpSocket *socket, bool outgoing)
         connect(socket, &QTcpSocket::connected, this, &OnlineSession::onConnected);
 }
 
+// 新连接先进入等待握手的列表：只有收到合法 hello 才占用房间，
+// 超时、发错消息或校验失败都只断开该连接，监听继续保持。
 void OnlineSession::onNewConnection()
 {
     if (state_ != State::Listening)
@@ -160,14 +196,131 @@ void OnlineSession::onNewConnection()
     QTcpSocket *peer = server_.nextPendingConnection();
     if (!peer)
         return;
-    server_.close();
+    if (handshakes_.size() >= MaxHandshakes) {
+        peer->abort();
+        peer->deleteLater();
+        return;
+    }
     peer->setParent(this);
+    PendingPeer pending;
+    pending.socket = peer;
+    connect(peer, &QTcpSocket::readyRead, this, [this, peer] { readHandshake(peer); });
+    connect(peer, &QTcpSocket::disconnected, this, [this, peer] { dropHandshake(peer); });
+    connect(peer, &QAbstractSocket::errorOccurred, this, [this, peer] { dropHandshake(peer); });
+    pending.timeout = new QTimer(peer);
+    pending.timeout->setSingleShot(true);
+    connect(pending.timeout, &QTimer::timeout, this, [this, peer] { dropHandshake(peer); });
+    pending.timeout->start(HandshakeTimeoutMs);
+    handshakes_.append(pending);
+    setStatus(QStringLiteral("玩家2已连接，等待握手…"));
+    if (peer->bytesAvailable() > 0)
+        readHandshake(peer);
+}
+
+void OnlineSession::readHandshake(QTcpSocket *peer)
+{
+    const auto entry = std::find_if(handshakes_.begin(), handshakes_.end(),
+                                    [peer](const PendingPeer &pending) {
+        return pending.socket == peer;
+    });
+    if (entry == handshakes_.end())
+        return;
+    entry->buffer += peer->readAll();
+    while (entry->socket) {
+        const int newline = entry->buffer.indexOf('\n');
+        if (newline < 0)
+            return;
+        QByteArray line = entry->buffer.left(newline);
+        entry->buffer.remove(0, newline + 1);
+        if (line.endsWith('\r'))
+            line.chop(1);
+        if (line.isEmpty())
+            continue;
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(line, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !document.isObject()
+            || document.object().value("type").toString() != QStringLiteral("hello")) {
+            dropHandshake(peer);
+            return;
+        }
+        // 握手消息只处理一条：之后该连接要么转正为对局连接，要么被断开。
+        handleHello(document.object(), peer);
+        return;
+    }
+}
+
+// 房间号、协议版本和构建标识都一致才占用房间；其余连接被断开，监听保持。
+void OnlineSession::acceptHandshake(QTcpSocket *peer)
+{
+    server_.close();
+    QList<QTcpSocket *> rejected;
+    QTimer *promotedTimer = nullptr;
+    QByteArray buffered;
+    for (const PendingPeer &pending : std::as_const(handshakes_)) {
+        if (!pending.socket)
+            continue;
+        if (pending.socket == peer) {
+            promotedTimer = pending.timeout;
+            buffered = pending.buffer;
+        } else {
+            if (pending.timeout)
+                pending.timeout->stop();
+            rejected.append(pending.socket);
+        }
+    }
+    handshakes_.clear();
+    for (QTcpSocket *other : rejected) {
+        other->abort();
+        other->deleteLater();
+    }
+    if (promotedTimer)
+        promotedTimer->stop();
     socket_ = peer;
     attachSocket(peer, false);
-    state_ = State::WaitHello;
-    setStatus(QStringLiteral("玩家2已连接，正在握手…"));
-    if (peer->bytesAvailable() > 0)
+    readBuffer_ = buffered;
+    state_ = State::WaitReady;
+    setStatus(QStringLiteral("玩家2已通过房间号校验，等待准备…"));
+    sendStart();
+    if (readBuffer_.contains('\n'))
         onReadyRead();
+}
+
+void OnlineSession::dropHandshake(QTcpSocket *peer)
+{
+    const auto entry = std::find_if(handshakes_.begin(), handshakes_.end(),
+                                    [peer](const PendingPeer &pending) {
+        return pending.socket == peer;
+    });
+    if (entry == handshakes_.end())
+        return;
+    if (entry->timeout)
+        entry->timeout->stop();
+    handshakes_.erase(entry);
+    if (peer)
+        peer->deleteLater();
+}
+
+// 带错误提示的拒绝：先写完再优雅关闭，否则对端可能只看到“连接已断开”。
+void OnlineSession::rejectHandshake(QTcpSocket *peer, const QString &message)
+{
+    const auto entry = std::find_if(handshakes_.begin(), handshakes_.end(),
+                                    [peer](const PendingPeer &pending) {
+        return pending.socket == peer;
+    });
+    if (entry != handshakes_.end()) {
+        if (entry->timeout)
+            entry->timeout->stop();
+        handshakes_.erase(entry);
+    }
+    if (!peer)
+        return;
+    QJsonObject reply;
+    reply.insert("type", "error");
+    reply.insert("message", message);
+    peer->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+    peer->flush();
+    connect(peer, &QTcpSocket::disconnected, peer, &QTcpSocket::deleteLater);
+    peer->disconnectFromHost();
 }
 
 void OnlineSession::onConnected()
@@ -286,6 +439,7 @@ void OnlineSession::sendHello()
     object.insert("type", "hello");
     object.insert("version", ProtocolVersion);
     object.insert("code", roomCode_);
+    object.insert("build", build());
     sendJson(object);
 }
 
@@ -295,6 +449,7 @@ void OnlineSession::sendStart()
     object.insert("type", "start");
     object.insert("version", ProtocolVersion);
     object.insert("code", roomCode_);
+    object.insert("build", build());
     object.insert("allyDurability", config_.allyDurability);
     object.insert("allyRespawnSeconds", config_.allyRespawnSeconds);
     object.insert("inputDelay", config_.inputDelay);
@@ -316,7 +471,8 @@ void OnlineSession::processPeerMessage(const QJsonObject &object)
     if (type == QStringLiteral("error")) {
         fail(object.value("message").toString(QStringLiteral("联机出错")));
     } else if (type == QStringLiteral("hello") && isHost_ && state_ == State::WaitHello) {
-        handleHello(object);
+        // 中继配对后的握手直接走对局连接；局域网的等待握手在 readHandshake 单独处理。
+        handleHello(object, socket_);
     } else if (type == QStringLiteral("start") && !isHost_ && state_ == State::WaitStart) {
         handleStart(object);
     } else if (type == QStringLiteral("ready") && isHost_ && state_ == State::WaitReady) {
@@ -335,12 +491,28 @@ void OnlineSession::processPeerMessage(const QJsonObject &object)
     }
 }
 
-void OnlineSession::handleHello(const QJsonObject &object)
+void OnlineSession::handleHello(const QJsonObject &object, QTcpSocket *peer)
 {
     const int version = object.value("version").toInt(-1);
     const QString code = object.value("code").toString();
-    if (version != ProtocolVersion || code != roomCode_) {
-        fail(QStringLiteral("房间号或协议版本不一致"));
+    QString problem;
+    if (version != ProtocolVersion)
+        problem = QStringLiteral("双方版本不一致，请更新到同一版本");
+    else if (code != roomCode_)
+        problem = QStringLiteral("房间号不一致");
+    else if (object.value("build").toString() != build())
+        problem = QStringLiteral("双方游戏版本不一致，请更新到同一版本");
+    if (!problem.isEmpty()) {
+        if (role_ == Role::LanHost && peer != socket_) {
+            // 局域网房间继续监听，只拒绝这一条连接。
+            rejectHandshake(peer, problem);
+        } else {
+            fail(problem);
+        }
+        return;
+    }
+    if (role_ == Role::LanHost && peer != socket_) {
+        acceptHandshake(peer);
         return;
     }
     state_ = State::WaitReady;
@@ -352,11 +524,20 @@ void OnlineSession::handleStart(const QJsonObject &object)
 {
     const int version = object.value("version").toInt(-1);
     const QString code = object.value("code").toString();
+    const QString peerBuild = object.value("build").toString();
     const int durability = object.value("allyDurability").toInt(0);
     const int respawn = object.value("allyRespawnSeconds").toInt(0);
     const int delay = object.value("inputDelay").toInt(0);
-    if (version != ProtocolVersion || code != roomCode_) {
-        fail(QStringLiteral("房间号或协议版本不一致"));
+    if (version != ProtocolVersion) {
+        fail(QStringLiteral("双方版本不一致，请更新到同一版本"));
+        return;
+    }
+    if (code != roomCode_) {
+        fail(QStringLiteral("房间号不一致"));
+        return;
+    }
+    if (peerBuild != build()) {
+        fail(QStringLiteral("双方游戏版本不一致，请更新到同一版本"));
         return;
     }
     if (durability < 1 || durability > 9 || respawn < 1 || respawn > 10

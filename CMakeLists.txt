@@ -19,6 +19,24 @@ add_library(services STATIC src/DatabaseManager.cpp src/AudioManager.cpp src/LLM
     src/OnlineSession.cpp src/OnlineSession.h src/LeaderboardClient.cpp src/LeaderboardClient.h)
 target_link_libraries(services PUBLIC Qt6::Multimedia Qt6::Sql Qt6::Network rules)
 target_include_directories(services PUBLIC src)
+# 联机握手比对构建标识（协议版本/提交短哈希/编译器-架构），不同构建的包不配对。
+execute_process(COMMAND git rev-parse --short HEAD
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE LUNAR_COMMIT RESULT_VARIABLE LUNAR_COMMIT_RC
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT LUNAR_COMMIT_RC EQUAL 0 OR NOT LUNAR_COMMIT)
+    set(LUNAR_COMMIT unknown)
+endif()
+if(MSVC)
+    set(LUNAR_CC msvc)
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(LUNAR_CC mingw)
+else()
+    set(LUNAR_CC ${CMAKE_CXX_COMPILER_ID})
+endif()
+string(TOLOWER "${LUNAR_CC}-${CMAKE_SYSTEM_PROCESSOR}" LUNAR_CCARCH)
+target_compile_definitions(services PRIVATE
+    LUNAR_BUILD_COMMIT="${LUNAR_COMMIT}" LUNAR_BUILD_CCARCH="${LUNAR_CCARCH}")
 add_library(views STATIC src/MainWindow.cpp src/Menu.cpp src/GameWidget.cpp)
 target_link_libraries(views PUBLIC rules services Qt6::Widgets)
 # 资源对象直接进入最终程序，避免静态库链接时把资源初始化代码丢弃。

@@ -2,11 +2,13 @@
 
 #include "GameEngine.h"
 #include <QJsonObject>
+#include <QList>
 #include <QMap>
 #include <QObject>
 #include <QPointer>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QTimer>
 
 // 房主传给玩家的开局参数。inputDelay 是两台电脑提前交换的帧数。
 struct OnlineConfig {
@@ -35,9 +37,15 @@ public:
     bool isHost() const { return isHost_; }
     quint16 listeningPort() const { return server_.serverPort(); }
 
+    // 构建标识“协议版本/提交短哈希/编译器-架构”，握手时两端必须一致。
+    static QString buildIdentity();
+
     // 只有在两端下一帧的输入都到齐时才返回 true，并给出这一帧的两个玩家输入。
     bool tryStep(const Input &localSample, Input *playerInput, Input *allyInput, quint64 *tick);
     void sendChecksum(quint64 tick, quint64 checksum);
+
+    // 只在测试中使用：替换本端构建标识，验证构建不一致时拒绝配对。
+    void setTestBuild(const QString &build) { buildOverride_ = build; }
 
 signals:
     void statusChanged(const QString &status);
@@ -52,11 +60,23 @@ private:
     };
     enum class Role { LanHost, LanGuest, ServerHost, ServerGuest };
 
+    // 等待握手的连接：收到合法 hello 前不占用房间，超时或校验失败只断开自己。
+    struct PendingPeer {
+        QPointer<QTcpSocket> socket;
+        QByteArray buffer;
+        QTimer *timeout = nullptr;
+    };
+
     void resetConnection();
     void fail(const QString &message);
     void setStatus(const QString &text);
+    QString build() const;
     void attachSocket(QTcpSocket *socket, bool outgoing);
     void onNewConnection();
+    void readHandshake(QTcpSocket *peer);
+    void acceptHandshake(QTcpSocket *peer);
+    void rejectHandshake(QTcpSocket *peer, const QString &message);
+    void dropHandshake(QTcpSocket *peer);
     void onConnected();
     void onReadyRead();
     void onSocketError();
@@ -69,7 +89,7 @@ private:
     void sendHello();
     void sendStart();
     void sendInput(quint64 tick, const Input &input);
-    void handleHello(const QJsonObject &object);
+    void handleHello(const QJsonObject &object, QTcpSocket *peer);
     void handleStart(const QJsonObject &object);
     void handleReady(const QJsonObject &object);
     void handleInput(const QJsonObject &object);
@@ -82,9 +102,11 @@ private:
     bool isHost_ = false;
     OnlineConfig config_;
     QString roomCode_;
+    QString buildOverride_;
     QTcpServer server_;
     QPointer<QTcpSocket> socket_;
     QByteArray readBuffer_;
+    QList<PendingPeer> handshakes_;
     QMap<quint64, Input> localInputs_;
     QMap<quint64, Input> remoteInputs_;
     QMap<quint64, quint64> localChecksums_;
