@@ -292,19 +292,8 @@ void MainWindow::paintHome(QPainter &p)
     };
     const QColor ink("#361b2b");
     const QRectF title(mid-163,93,326,115);
-    {
-        // 94px 标题的路径描边同样走缓存：影子层与主层共用一张贴图偏移一次。
-        Glyph &glyph = outlinedText(p, "幻月谭", face("Ma Shan Zheng",94,6), QColor("#ffedbb"), 3.0);
-        p.save();
-        p.resetTransform();
-        const QPointF anchor(title.center());
-        const double halfW = glyph.anchor.x(), halfH = glyph.anchor.y();
-        p.setOpacity(qMin(1.0,animation.elapsed()/300.0) * 0.85);
-        p.drawPixmap(QPointF(anchor.x()-halfW+1, anchor.y()-halfH+2), glyph.pix);
-        p.setOpacity(qMin(1.0,animation.elapsed()/300.0));
-        p.drawPixmap(QPointF(anchor.x()-halfW, anchor.y()-halfH), glyph.pix);
-        p.restore();
-    }
+    centered(title.translated(1,2),"幻月谭",face("Ma Shan Zheng",94,6),QColor("#ffedbb"));
+    centered(title,"幻月谭",face("Ma Shan Zheng",94,6),ink);
     const QRectF sign(mid+149,137,22,43);
     p.fillRect(sign,QColor("#a52b2a"));
     centered(sign,"镜\n湖",face("KaiTi",16),ivory);
@@ -316,16 +305,19 @@ void MainWindow::paintHome(QPainter &p)
     for (int i=0; i<labels.size(); ++i) {
         const double weight = i == cursor ? t : i == previous ? 1-t : 0;
         const auto c = itemRect(i).center();
-        const int luminance = 158 + qRound(97*weight);
+        // 亮度按 8 级量化：选择动画期间不至于每帧重建一张贴图。
+        const int luminance = 158 + qBound(0, qRound(97*weight/8.0)*8, 96);
         const QColor fill(luminance,luminance,luminance);
-        // 描边文字是设备分辨率贴图，直接在未变换的画笔上平移缩放。
+        // 贴图按“fit 变换×设备像素比”的分辨率构建；锚点同样映射到设备坐标再绘制，
+        // 否则窗口留边（fit 平移量≠0）时文字会整体偏移。与 GameWidget::blitAt 同一约定。
+        const QTransform device = p.deviceTransform();
         Glyph &glyph = outlinedText(p, labels[i], Artwork::display(34), fill, 4.4);
         p.save();
-        p.resetTransform();
-        p.translate(c);
+        p.scale(1/device.m11(), 1/device.m22());
+        p.translate(device.map(c) - QPointF(device.dx(), device.dy()));
         p.scale(1+0.058*weight,1+0.058*weight);
-        const double halfW = glyph.anchor.x(), halfH = glyph.anchor.y();
-        p.drawPixmap(QPointF(-halfW,-halfH), glyph.pix);
+        p.drawPixmap(QPointF(-glyph.anchor.x()*device.m11(), -glyph.anchor.y()*device.m22()),
+                     glyph.pix);
         p.restore();
     }
     if (!warning.isEmpty())

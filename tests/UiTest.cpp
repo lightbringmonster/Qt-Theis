@@ -575,6 +575,9 @@ private slots:
         for (const auto &size : {QSize(1280,720), QSize(672,504), QSize(900,800)}) {
             w.resize(size);
             QCoreApplication::processEvents();
+            // 宽屏主菜单单独截图：画布 4:3，留边时手绘层的平移量必须生效。
+            if (size == QSize(1280,720))
+                shot(w,"21-home-wide");
             const auto t = w.layoutTransform();
             for (int i=0; i<7; ++i) {
                 const auto bounds = t.mapRect(w.itemRect(i));
