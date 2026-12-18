@@ -17,63 +17,6 @@ QScrollBar:vertical { background: #191e3b; border: none; width: 9px; }
 QScrollBar::handle:vertical { background: #d8b88b; min-height: 16px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-#networkPage, #leaderboardPage { background: transparent; }
-#networkPage QLabel, #leaderboardPage QLabel { color: #f4f0e8; background: transparent; }
-#networkPage QLabel#mutedLabel, #leaderboardPage QLabel#mutedLabel { color: #aab3cc; }
-#leaderboardPage QLabel#leaderboardAccount { color: #ffdc9c; }
-#networkPage QLineEdit, #leaderboardPage QLineEdit {
-    background: rgba(7, 13, 38, 185);
-    border: 1px solid #71637a;
-    border-radius: 4px;
-    color: #fff6e8;
-    padding: 4px 8px;
-    selection-background-color: #8f3e59;
-    selection-color: #fff6e8;
-}
-#networkPage QLineEdit:focus, #leaderboardPage QLineEdit:focus { border: 1px solid #f4b779; }
-#networkPage QPushButton, #leaderboardPage QPushButton {
-    background: rgba(28, 26, 56, 235);
-    border: 1px solid #92785f;
-    border-radius: 4px;
-    color: #ffe8c2;
-    padding: 6px 14px;
-}
-#networkPage QPushButton:hover, #leaderboardPage QPushButton:hover {
-    background: rgba(83, 43, 66, 235);
-    border-color: #f4b779;
-    color: #fff2ce;
-}
-#networkPage QPushButton:pressed, #leaderboardPage QPushButton:pressed { background: #6f2d4d; }
-#networkPage QPushButton:disabled, #leaderboardPage QPushButton:disabled {
-    color: #8d8a9b;
-    border-color: #4b4658;
-}
-#networkTabs::pane {
-    background: rgba(7, 13, 38, 120);
-    border: 1px solid #71637a;
-    border-radius: 5px;
-    top: -1px;
-}
-#networkTabs QTabBar::tab {
-    background: rgba(22, 25, 52, 220);
-    color: #d9d7e8;
-    border: 1px solid #71637a;
-    border-bottom: none;
-    border-top-left-radius: 4px;
-    border-top-right-radius: 4px;
-    padding: 6px 20px;
-    margin-right: 2px;
-}
-#networkTabs QTabBar::tab:selected { color: #ffdc9c; background: rgba(65, 45, 80, 235); }
-#networkTabs QTabBar::tab:hover { color: #fff6e8; }
-#leaderboardPage QTableWidget, #networkPage QTableWidget {
-    background: rgba(7, 13, 38, 66);
-    alternate-background-color: rgba(52, 60, 98, 95);
-    gridline-color: transparent;
-    color: #f4f0e8;
-    border: 1px solid #71637a;
-    outline: none;
-}
 QSlider::groove:horizontal { height: 4px; background: #555977; }
 QSlider::sub-page:horizontal { background: #ebbc8a; }
 QSlider::handle:horizontal {
