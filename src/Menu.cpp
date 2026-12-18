@@ -224,6 +224,43 @@ void MainWindow::back()
     else switchTo(page == Settings ? backPage : Home);
 }
 
+// 返回 text 的描边贴图：首次或参数变化时按设备分辨率构建，之后只是贴图搬运。
+// 文字路径的 addText 与双层描边是菜单页每帧 30ms+ 的主要开销，全部走这里。
+MainWindow::Glyph &MainWindow::outlinedText(QPainter &p, const QString &text, const QFont &font,
+                                            const QColor &ink, double stroke)
+{
+    const double zoom = p.deviceTransform().m11();
+    const QString key = QString::number(qRound(zoom * 100)) + '/' + text + '/'
+        + font.family() + font.styleName() + '/' + QString::number(font.pixelSize()) + '/'
+        + QString::number(int(ink.rgba()));
+    Glyph &glyph = menuGlyphs[key];
+    if (glyph.pix.isNull() || glyph.text != text || glyph.ink != ink
+        || glyph.font != font || glyph.stroke != stroke) {
+        QPainterPath path;
+        path.addText(0, 0, font, text);
+        const QRectF box = path.boundingRect();
+        const double pad = stroke + 3.2;  // 双层描边加半像素余量
+        QPixmap pix(qCeil((box.width() + 2*pad) * zoom),
+                    qCeil((box.height() + 2*pad) * zoom));
+        pix.fill(Qt::transparent);
+        QPainter g(&pix);
+        g.scale(zoom, zoom);
+        g.translate(pad - box.left(), pad - box.top());
+        g.setRenderHint(QPainter::Antialiasing);
+        g.strokePath(path, QPen(QColor(27,16,36,95), stroke + 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        g.strokePath(path, QPen(QColor("#180f1e"), stroke, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        g.fillPath(path, ink);
+        g.end();
+        glyph.pix = pix;
+        glyph.text = text;
+        glyph.ink = ink;
+        glyph.font = font;
+        glyph.stroke = stroke;
+        glyph.anchor = QPointF(pad + box.width(), pad + box.height()/2);
+    }
+    return glyph;
+}
+
 // 主菜单保留整幅金箔山水。用居中描边字的明暗和轻微缩放标明选择。
 void MainWindow::paintHome(QPainter &p)
 {
@@ -255,8 +292,19 @@ void MainWindow::paintHome(QPainter &p)
     };
     const QColor ink("#361b2b");
     const QRectF title(mid-163,93,326,115);
-    centered(title.translated(1,2),"幻月谭",face("Ma Shan Zheng",94,6),QColor("#ffedbb"));
-    centered(title,"幻月谭",face("Ma Shan Zheng",94,6),ink);
+    {
+        // 94px 标题的路径描边同样走缓存：影子层与主层共用一张贴图偏移一次。
+        Glyph &glyph = outlinedText(p, "幻月谭", face("Ma Shan Zheng",94,6), QColor("#ffedbb"), 3.0);
+        p.save();
+        p.resetTransform();
+        const QPointF anchor(title.center());
+        const double halfW = glyph.anchor.x(), halfH = glyph.anchor.y();
+        p.setOpacity(qMin(1.0,animation.elapsed()/300.0) * 0.85);
+        p.drawPixmap(QPointF(anchor.x()-halfW+1, anchor.y()-halfH+2), glyph.pix);
+        p.setOpacity(qMin(1.0,animation.elapsed()/300.0));
+        p.drawPixmap(QPointF(anchor.x()-halfW, anchor.y()-halfH), glyph.pix);
+        p.restore();
+    }
     const QRectF sign(mid+149,137,22,43);
     p.fillRect(sign,QColor("#a52b2a"));
     centered(sign,"镜\n湖",face("KaiTi",16),ivory);
@@ -268,12 +316,16 @@ void MainWindow::paintHome(QPainter &p)
     for (int i=0; i<labels.size(); ++i) {
         const double weight = i == cursor ? t : i == previous ? 1-t : 0;
         const auto c = itemRect(i).center();
-        p.save();
-        p.translate(c);
-        p.scale(1+0.058*weight,1+0.058*weight);
         const int luminance = 158 + qRound(97*weight);
         const QColor fill(luminance,luminance,luminance);
-        Artwork::outlined(p,labels[i],Artwork::display(34),{},fill,4.4);
+        // 描边文字是设备分辨率贴图，直接在未变换的画笔上平移缩放。
+        Glyph &glyph = outlinedText(p, labels[i], Artwork::display(34), fill, 4.4);
+        p.save();
+        p.resetTransform();
+        p.translate(c);
+        p.scale(1+0.058*weight,1+0.058*weight);
+        const double halfW = glyph.anchor.x(), halfH = glyph.anchor.y();
+        p.drawPixmap(QPointF(-halfW,-halfH), glyph.pix);
         p.restore();
     }
     if (!warning.isEmpty())

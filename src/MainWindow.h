@@ -33,7 +33,6 @@ public:
 class MainWindow : public QMainWindow {
 public:
     explicit MainWindow(const QString &dataDir);
-
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
@@ -121,4 +120,10 @@ private:
     void placeControls();
     void paintHome(QPainter &p);
     void paintMenu();
+    // 描边文字按设备分辨率缓存成贴图；窗口缩放或文字变化时才重建。
+    // GameWidget::Glyph 的菜单版：文本路径的 addText+双层描边每帧重算太贵。
+    struct Glyph { QPixmap pix; QPointF anchor; QString text; QColor ink; QFont font; double stroke = 0; };
+    Glyph &outlinedText(QPainter &p, const QString &text, const QFont &font,
+                        const QColor &ink, double stroke);
+    QHash<QString, Glyph> menuGlyphs;
 };

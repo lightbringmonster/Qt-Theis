@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "Artwork.h"
 #include "AutoPlay.h"
 #include "LLMAI.h"
 #include <QApplication>
@@ -6,6 +7,7 @@
 #include <QDir>
 #include <QFontDatabase>
 #include <QLineEdit>
+#include <QPainter>
 #include <QPushButton>
 #include <QSlider>
 #include <QTableView>
@@ -626,9 +628,58 @@ private slots:
         QVERIFY(QFile(":/styles/theme.qss").size() > 0);
     }
 
-    // 在多次换页后确认所有输入都已释放，长按 X 只消耗一张符卡。
-    void transitions()
+    // 测量主菜单一次完整重绘的耗时：背景整幅缩放 + 文字路径描边都在每帧重算。
+    void menuPaintCost()
     {
+        QTemporaryDir dir;
+        W w(dir.path());
+        openWindow(w);
+        w.pulse.stop();
+        QPixmap target(w.menu->size());
+        // 只画背景：整幅 1008x756 贴图经平滑变换缩放绘制。
+        QVector<double> bg;
+        for (int i = 0; i < 60; ++i) {
+            QElapsedTimer clock;
+            clock.start();
+            QPixmap frame(w.menu->size());
+            frame.fill(QColor("#06091a"));
+            QPainter p(&frame);
+            p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+            p.setTransform(w.layoutTransform());
+            const QRect canvas(QPoint(), Artwork::Canvas);
+            const auto size = canvas.size().scaled(w.art.size(), Qt::KeepAspectRatio);
+            QRect crop(QPoint(), size);
+            crop.moveCenter(w.art.rect().center());
+            p.drawPixmap(canvas, w.art, crop);
+            p.end();
+            QPainter t(&target);
+            t.drawPixmap(0, 0, frame);
+            t.end();
+            if (i >= 10) bg.append(clock.nsecsElapsed() / 1e6);
+        }
+        std::sort(bg.begin(), bg.end());
+        qInfo() << "menu background only median ms" << bg[bg.size()/2];
+
+        // 完整一帧（paintMenu 路径）。
+        QVector<double> samples;
+        for (int i = 0; i < 60; ++i) {
+            QElapsedTimer clock;
+            clock.start();
+            w.menu->render(&target);
+            if (i >= 10)
+                samples.append(clock.nsecsElapsed() / 1e6);
+        }
+        std::sort(samples.begin(), samples.end());
+        qInfo() << "menu paint full frame" << target.size()
+                << "median ms" << samples[samples.size()/2]
+                << "p90 ms" << samples[samples.size()*9/10];
+        QVERIFY2(samples[samples.size()/2] < 16.0,
+                 qPrintable(QStringLiteral("menu repaint too slow: %1 ms median")
+                                .arg(samples[samples.size()/2])));
+    }
+
+    // 在多次换页后确认所有输入都已释放，长按 X 只消耗一张符卡。
+    void transitions()    {
         QTemporaryDir dir;
         W w(dir.path());
         openWindow(w);
