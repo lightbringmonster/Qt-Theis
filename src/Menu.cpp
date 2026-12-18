@@ -5,7 +5,6 @@
 #include <QPainterPath>
 #include <QSlider>
 #include <QTableView>
-#include <QTableWidget>
 #include <cmath>
 
 namespace {
@@ -62,13 +61,10 @@ QVariant RecordModel::data(const QModelIndex &index, int role) const
 int MainWindow::itemCount() const
 {
     switch (page) {
-    case Home: return 7;
+    case Home: return 5;
     case Paused: return 4;
-    case Settings: return 10;
-    case Records: return 6;
-    case Result: return game->engine.mode == GameMode::Single ? 3 : 2;
-    case Network:
-    case Leaderboard: return 1;
+    case Settings: case Records: return 6;
+    case Result: return 2;
     default: return 1;
     }
 }
@@ -79,17 +75,12 @@ QRectF MainWindow::itemRect(int i) const
     switch (page) {
     case Home: return {Artwork::Canvas.width()/2.0-164, 279.0+45*i, 328, 45};
     case Paused: return {132, 291.0+63*i, 339, 58};
-    case Settings: return {78, 168.0+52*i, i>=8 ? 338.0 : 526.0, 44};
+    case Settings: return {78, 190.0+73*i+(i>=4 ? 28 : 0), i>=4 ? 338.0 : 526.0, 58};
     case Records:
         if (i == 5) return {70, 640, 238, 55};
         return {i < 3 ? 76.0+114*i : 577.0+184*(i-3), 178, i < 3 ? 108.0 : 171.0, 46};
     case About: return {76, 590, 269, 58};
-    case Network:
-    case Leaderboard: return {70, 640, 238, 55};
-    case Result:
-        if (game->engine.mode == GameMode::Single)
-            return {82, 505.0+58*i, 340, 54};
-        return {82, 513.0+66*i, 340, 58};
+    case Result: return {82, 513.0+66*i, 340, 58};
     default: return {};
     }
 }
@@ -104,32 +95,13 @@ QTransform MainWindow::layoutTransform() const
 void MainWindow::placeControls()
 {
     const auto t = layoutTransform();
-    auto applyPageFont = [](QWidget *page, const QFont &font) {
-        page->setFont(font);
-        const auto children = page->findChildren<QWidget *>();
-        for (QWidget *child : children)
-            child->setFont(font);
-    };
     for (int i = 0; i < 2; ++i)
-        sliders[i]->setGeometry(t.mapRect(QRectF(286, 171+52*i, 222, 38)).toRect());
+        sliders[i]->setGeometry(t.mapRect(QRectF(286, 200+73*i, 222, 38)).toRect());
     table->setGeometry(t.mapRect(QRectF(78, 246, 852, 369)).toRect());
     table->setFont(face(cn, qMax(11, qRound(17*t.m11()))));
     table->horizontalHeader()->setFont(table->font());
     table->verticalHeader()->setDefaultSectionSize(qRound(46*t.m11()));
     table->horizontalHeader()->setFixedHeight(qRound(46*t.m11()));
-    if (networkPage) {
-        networkPage->setGeometry(t.mapRect(QRectF(78, 160, 852, 452)).toRect());
-        applyPageFont(networkPage, face(cn, qMax(12, qRound(17 * t.m11()))));
-    }
-    if (leaderboardPage) {
-        leaderboardPage->setGeometry(t.mapRect(QRectF(70, 152, 868, 470)).toRect());
-        applyPageFont(leaderboardPage, face(cn, qMax(12, qRound(17 * t.m11()))));
-    }
-    if (leaderboardTable) {
-        leaderboardTable->setFont(face(cn, qMax(12, qRound(17 * t.m11()))));
-        leaderboardTable->verticalHeader()->setDefaultSectionSize(qRound(44 * t.m11()));
-        leaderboardTable->horizontalHeader()->setFixedHeight(qRound(42 * t.m11()));
-    }
 }
 
 void MainWindow::select(int item)
@@ -148,11 +120,9 @@ void MainWindow::activate(int direction)
     audio.play("confirm");
     if (page == Home) {
         if (cursor == 0) startGame();
-        else if (cursor == 1) switchTo(Network);
-        else if (cursor == 2) switchTo(Leaderboard);
-        else if (cursor == 3) switchTo(Records);
-        else if (cursor == 4) switchTo(Settings);
-        else if (cursor == 5) switchTo(About);
+        else if (cursor == 1) switchTo(Records);
+        else if (cursor == 2) switchTo(Settings);
+        else if (cursor == 3) switchTo(About);
         else close();
     } else if (page == Paused) {
         if (cursor == 0) switchTo(Playing);
@@ -163,33 +133,14 @@ void MainWindow::activate(int direction)
             auto *s = sliders[cursor];
             s->setValue(s->value() + direction*5);
         } else if (cursor == 2) {
-            const int step = direction == 0 ? 1 : direction;
-            gameMode = GameMode((int(gameMode) + step + 3) % 3);
-            applySettings(isFullScreen());
-        } else if (cursor == 3) {
-            allyDurability = direction == 0
-                ? allyDurability % 9 + 1
-                : qBound(1, allyDurability + direction, 9);
-            applySettings(isFullScreen());
-        } else if (cursor == 4) {
-            allyRespawnSeconds = direction == 0
-                ? allyRespawnSeconds % 10 + 1
-                : qBound(1, allyRespawnSeconds + direction, 10);
-            applySettings(isFullScreen());
-        } else if (cursor == 5) {
             applySettings(!isFullScreen());
-        } else if (cursor == 6) {
+        } else if (cursor == 3) {
             game->showFps = !game->showFps;
             applySettings(isFullScreen());
-        } else if (cursor == 7) {
-            configureAI();
-        } else if (cursor == 8) {
+        } else if (cursor == 4) {
             sliders[0]->setValue(35);
             sliders[1]->setValue(55);
             game->showFps = false;
-            gameMode = GameMode::Single;
-            allyDurability = 3;
-            allyRespawnSeconds = 5;
             applySettings(false);
         } else switchTo(backPage);
     } else if (page == Records && cursor != 5) {
@@ -201,64 +152,18 @@ void MainWindow::activate(int direction)
             byScore = cursor == 3;
         }
         refreshRecords();
-    } else if (page == Result) {
-        if (cursor == 0) {
-            if (game->engine.mode == GameMode::DuoOnline)
-                switchTo(Network);
-            else
-                startGame();
-        } else if (game->engine.mode == GameMode::Single && cursor == 1) {
-            uploadCurrentScore();
-        } else {
-            switchTo(Home);
-        }
+    } else if (page == Result && cursor == 0) {
+        startGame();
     } else switchTo(Home);
 }
 
 // 返回路径独立于重新开局，设置页可以回到原来的暂停菜单。
 void MainWindow::back()
 {
-    if (page == Home) select(itemCount() - 1);
+    if (page == Home) select(4);
     else if (page == Playing) switchTo(Paused);
     else if (page == Paused) switchTo(Playing);
     else switchTo(page == Settings ? backPage : Home);
-}
-
-// 返回 text 的描边贴图：首次或参数变化时按设备分辨率构建，之后只是贴图搬运。
-// 文字路径的 addText 与双层描边是菜单页每帧 30ms+ 的主要开销，全部走这里。
-MainWindow::Glyph &MainWindow::outlinedText(QPainter &p, const QString &text, const QFont &font,
-                                            const QColor &ink, double stroke)
-{
-    const double zoom = p.deviceTransform().m11();
-    const QString key = QString::number(qRound(zoom * 100)) + '/' + text + '/'
-        + font.family() + font.styleName() + '/' + QString::number(font.pixelSize()) + '/'
-        + QString::number(int(ink.rgba()));
-    Glyph &glyph = menuGlyphs[key];
-    if (glyph.pix.isNull() || glyph.text != text || glyph.ink != ink
-        || glyph.font != font || glyph.stroke != stroke) {
-        QPainterPath path;
-        path.addText(0, 0, font, text);
-        const QRectF box = path.boundingRect();
-        const double pad = stroke + 3.2;  // 双层描边加半像素余量
-        QPixmap pix(qCeil((box.width() + 2*pad) * zoom),
-                    qCeil((box.height() + 2*pad) * zoom));
-        pix.fill(Qt::transparent);
-        QPainter g(&pix);
-        g.scale(zoom, zoom);
-        g.translate(pad - box.left(), pad - box.top());
-        g.setRenderHint(QPainter::Antialiasing);
-        g.strokePath(path, QPen(QColor(27,16,36,95), stroke + 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        g.strokePath(path, QPen(QColor("#180f1e"), stroke, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        g.fillPath(path, ink);
-        g.end();
-        glyph.pix = pix;
-        glyph.text = text;
-        glyph.ink = ink;
-        glyph.font = font;
-        glyph.stroke = stroke;
-        glyph.anchor = QPointF(pad + box.width(), pad + box.height()/2);
-    }
-    return glyph;
 }
 
 // 主菜单保留整幅金箔山水。用居中描边字的明暗和轻微缩放标明选择。
@@ -299,25 +204,17 @@ void MainWindow::paintHome(QPainter &p)
     centered(sign,"镜\n湖",face("KaiTi",16),ivory);
     centered({mid-200,202,400,30},"LUNAR PHANTASM",face(roman,16,4),ink);
 
-    static const QStringList labels{"Start Game","Network Play","Leaderboard","Player Record",
-                                    "Settings","About","Exit Game"};
+    static const QStringList labels{"Start Game","Player Record","Settings","About","Exit Game"};
     const double t = 1-std::pow(1-qMin(1.0,selection.elapsed()/150.0),3);
     for (int i=0; i<labels.size(); ++i) {
         const double weight = i == cursor ? t : i == previous ? 1-t : 0;
         const auto c = itemRect(i).center();
-        // 亮度按 8 级量化：选择动画期间不至于每帧重建一张贴图。
-        const int luminance = 158 + qBound(0, qRound(97*weight/8.0)*8, 96);
-        const QColor fill(luminance,luminance,luminance);
-        // 贴图按“fit 变换×设备像素比”的分辨率构建；锚点同样映射到设备坐标再绘制，
-        // 否则窗口留边（fit 平移量≠0）时文字会整体偏移。与 GameWidget::blitAt 同一约定。
-        const QTransform device = p.deviceTransform();
-        Glyph &glyph = outlinedText(p, labels[i], Artwork::display(34), fill, 4.4);
         p.save();
-        p.scale(1/device.m11(), 1/device.m22());
-        p.translate(device.map(c) - QPointF(device.dx(), device.dy()));
+        p.translate(c);
         p.scale(1+0.058*weight,1+0.058*weight);
-        p.drawPixmap(QPointF(-glyph.anchor.x()*device.m11(), -glyph.anchor.y()*device.m22()),
-                     glyph.pix);
+        const int luminance = 158 + qRound(97*weight);
+        const QColor fill(luminance,luminance,luminance);
+        Artwork::outlined(p,labels[i],Artwork::display(34),{},fill,4.4);
         p.restore();
     }
     if (!warning.isEmpty())
@@ -351,15 +248,13 @@ void MainWindow::paintMenu()
             return;
         }
         p.fillRect(canvas,QColor(30,10,43,68));
-        const bool darkPage = page == Records || page == Network || page == Leaderboard;
-        if (darkPage) p.fillRect(canvas, QColor(8,9,35,211));
+        if (page == Records) p.fillRect(canvas, QColor(8,9,35,211));
     }
     QLinearGradient shade(0,0,835,0);
     shade.setColorAt(0,QColor(14,9,32,233));
     shade.setColorAt(0.66,QColor(32,14,43,194));
     shade.setColorAt(1,Qt::transparent);
-    const bool darkPage = page == Records || page == Network || page == Leaderboard;
-    if (!darkPage) {
+    if (page != Records) {
         p.setOpacity(page == Paused ? 0.48 : 1.0);
         p.fillRect(canvas,shade);
         p.setOpacity(1);
@@ -388,36 +283,21 @@ void MainWindow::paintMenu()
         text(80,106,"Settings",face(roman,58,2));
         text(334,105,"游戏设置",face("KaiTi",26,3),gold);
         rule(82,144,514);
-        labels = {"背景音乐","游戏音效","游戏模式","友机耐久","友机退场","全屏模式","显示帧率",
-                  "AI接口配置","Defaults","Back"};
-        translations = {"","","","","","","","","恢复默认","返回"};
+        labels = {"背景音乐","游戏音效","全屏模式","显示帧率","Defaults","Back"};
+        translations = {"","","","","恢复默认","返回"};
     } else if (page == About) {
         text(80,111,"About",face(roman,56,3));
         text(280,107,"关于作品",face("KaiTi",26,3),gold);
         rule(82,144,485);
         text(82,207,"幻月谭   /   Lunar Phantasm",face(cn,24),gold);
         text(82,251,"基于 Qt 框架的二维弹幕射击游戏设计与实现",face(cn,19));
-        text(82,288,"单人或双人 AI 纵向弹幕  ·  镜湖参道  ·  Qt 6 Widgets",face(cn,17),mist);
+        text(82,288,"单人纵向弹幕  ·  镜湖参道  ·  Qt 6 Widgets",face(cn,17),mist);
         const QStringList keys{"方向键  /  WASD","自动射击","Shift","X","Esc"};
         const QStringList actions{"移动","进入战斗后自动连射","低速移动，红点为受击范围","消耗符卡，清除敌方弹幕","暂停或继续"};
         for (int i=0; i<keys.size(); ++i) {
             text(82,351+i*43,keys[i],face(cn,18),gold);
             text(270,351+i*43,actions[i],face(cn,18));
         }
-        text(82,556,"Network Play 支持双人联机；Leaderboard 可登录并上传单人模式成绩。",face(cn,15),mist);
-        text(82,579,"Settings 可切换双人 AI、填写接口；AI增强离线时自动回退本地规则。",face(cn,15),mist);
-        labels = {"Back"};
-        translations = {"返回"};
-    } else if (page == Network) {
-        text(77,97,"Network",face(roman,50,2));
-        text(308,95,"联机对战",face("KaiTi",26,3),gold);
-        rule(82,144,485);
-        labels = {"Back"};
-        translations = {"返回"};
-    } else if (page == Leaderboard) {
-        text(77,97,"Leaderboard",face(roman,44,2));
-        text(482,95,"排行榜",face("KaiTi",26,3),gold);
-        rule(82,144,620);
         labels = {"Back"};
         translations = {"返回"};
     } else if (page == Records) {
@@ -446,23 +326,8 @@ void MainWindow::paintMenu()
             text(85,344+42*i,names[i],face(cn,19,3),mist);
             text(302,345+42*i,values[i],face(roman,24,2));
         }
-        if (e.mode == GameMode::DuoOnline) {
-            labels = {"Network","Main Menu"};
-            translations = {"再次联机","返回主菜单"};
-            text(82,690,"联机对局不计入本地战绩",face(cn,16),mist);
-        } else if (e.mode == GameMode::Single) {
-            labels = {"Restart","Upload Score","Main Menu"};
-            translations = {"重新开始","上传成绩","返回主菜单"};
-            if (!resultNotice.isEmpty())
-                text(82,690,QFontMetrics(face(cn,16)).elidedText(resultNotice,Qt::ElideRight,840),
-                     face(cn,16),resultNoticeError ? pink : gold);
-        } else {
-            labels = {"Restart","Main Menu"};
-            translations = {"重新开始","返回主菜单"};
-        }
-        if (e.mode != GameMode::Single && e.mode != GameMode::DuoOnline && !e.allyLine.isEmpty())
-            text(82,690,QFontMetrics(face(cn,16)).elidedText("AI  " + e.allyLine,Qt::ElideRight,840),
-                 face(cn,16),gold);
+        labels = {"Restart","Main Menu"};
+        translations = {"重新开始","返回主菜单"};
     }
 
     // 被选项逐渐向右滑出。筛选页分别标出键盘焦点和已生效的筛选条件。
@@ -490,25 +355,11 @@ void MainWindow::paintMenu()
                                  (i>=3 && (byScore ? 3 : 4)==i);
             text(x,y+7,labels[i],face(cn,18),applied ? gold : mist);
             if (applied) p.fillRect(int(r.left())+36,int(r.bottom())-2,49,2,gold);
-        } else if (page == Settings && i<8) {
+        } else if (page == Settings && i<4) {
             text(x,y+7,labels[i],face(cn,21),ink);
-            QString value;
-            if (i < 2) {
-                value = QString::number(sliders[i]->value()) + "%";
-            } else if (i == 2) {
-                value = gameMode == GameMode::Single ? QStringLiteral("单人")
-                    : gameMode == GameMode::DuoLocal ? QStringLiteral("双人 · 本地AI")
-                    : QStringLiteral("双人 · AI增强");
-            } else if (i == 3) {
-                value = QString::number(allyDurability);
-            } else if (i == 4) {
-                value = QString::number(allyRespawnSeconds) + " s";
-            } else if (i == 7) {
-                value = aiConfigStatus();
-            } else {
-                value = (i == 5 ? isFullScreen() : game->showFps) ? "ON" : "OFF";
-            }
-            text(529,y+7,value,(i==2 || i==7) ? face(cn,19) : face(roman,20),gold);
+            const bool on = i==2 ? isFullScreen() : game->showFps;
+            text(529,y+7,i<2 ? QString::number(sliders[i]->value())+"%" : on ? "ON" : "OFF",
+                 face(roman,20),gold);
         } else {
             text(x,y+10,labels[i],face(roman,active ? 32 : 28),ink);
             p.setFont(face(cn,17,1));
@@ -519,6 +370,6 @@ void MainWindow::paintMenu()
     if (!warning.isEmpty()) {
         text(71,717,QFontMetrics(face(cn,15)).elidedText(warning,Qt::ElideRight,960),face(cn,15),pink);
     } else if (page == Settings) {
-        text(83,706,"← →  调节音量 / 修改数值       Z / Enter  切换 / 打开       Esc  返回",face(cn,16),mist);
+        text(83,706,"← →  调节音量       Z / Enter  切换       Esc  返回",face(cn,16),mist);
     }
 }
